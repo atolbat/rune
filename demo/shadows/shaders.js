@@ -72,15 +72,19 @@ in vec4 v_shadow;
 out vec4 o;
 void main() {
   vec3 s = v_shadow.xyz / v_shadow.w;
+  // THE NDC->UV REMAP: s.xy is the raw NDC ([-1,1]) — the texture UV is
+  // (ndc+1)/2. Sampling the raw NDC squeezed every shadow toward the map's
+  // center and let the [0,1] guard pass only a quarter of the footprint.
+  vec2 suv = s.xy * 0.5 + 0.5;
   float lit = 1.0;
   // GL NDC z ∈ [-1,1] → the window depth [0,1] the shadow map stored
   float sz = s.z * 0.5 + 0.5;
-  if (s.x > 0.0 && s.x < 1.0 && s.y > 0.0 && s.y < 1.0 && sz < 1.0) {
+  if (suv.x > 0.0 && suv.x < 1.0 && suv.y > 0.0 && suv.y < 1.0 && sz < 1.0) {
     float sum = 0.0;
     for (int dy = -1; dy <= 1; dy++) {
       for (int dx = -1; dx <= 1; dx++) {
         vec2 off = vec2(float(dx), float(dy)) * u_mode.y * u_mode.w;
-        float d = texture(u_shadowMap, s.xy + off).r;
+        float d = texture(u_shadowMap, suv + off).r;
         sum += (sz - u_mode.z > d) ? 0.0 : 1.0;
       }
     }
@@ -128,17 +132,23 @@ fn vsMain(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @loc
 @fragment
 fn fsMain(vin: VSOut) -> @location(0) vec4<f32> {
   let s = vin.shadow.xyz / vin.shadow.w;
+  // THE NDC->UV REMAP + THE WG Y CONVENTION: the WG rasterizer maps NDC
+  // y +1 to the framebuffer's FIRST row (v=0) — the GL maps it to the last
+  // row — so the WG lookup flips y: v = (1 - ndc.y)/2. The raw-NDC lookup
+  // (the pre-fix bug, both backends) squeezed the shadows toward the map
+  // center and gated a quarter of the footprint.
+  let suv = vec2<f32>(s.x * 0.5 + 0.5, 0.5 - s.y * 0.5);
   var lit = 1.0;
   // both backends now share the GL depth convention (the WG vertex remaps
   // clip z): window depth = (NDC z + 1) / 2, matching the stored pos.z
   let sz = s.z * 0.5 + 0.5;
-  if (s.x > 0.0 && s.x < 1.0 && s.y > 0.0 && s.y < 1.0 && sz < 1.0) {
+  if (suv.x > 0.0 && suv.x < 1.0 && suv.y > 0.0 && suv.y < 1.0 && sz < 1.0) {
     var sum = 0.0;
     let r = u.u_mode.w;
     for (var dy = -1; dy <= 1; dy = dy + 1) {
       for (var dx = -1; dx <= 1; dx = dx + 1) {
         let off = vec2<f32>(f32(dx), f32(dy)) * u.u_mode.y * r;
-        let d = textureSampleLevel(u_shadowMap, u_shadowSamp, s.xy + off, 0.0);
+        let d = textureSampleLevel(u_shadowMap, u_shadowSamp, suv + off, 0.0);
         sum = sum + select(1.0, 0.0, sz - u.u_mode.z > d.r);
       }
     }
@@ -167,21 +177,6 @@ void main() {
   vec2 uv = vec2(v_uv.x, 1.0 - v_uv.y);
   vec3 hdr = texture(u_hdr, uv).rgb * u_tone.x;
   o = vec4(pow(aces(hdr), vec3(1.0 / 2.2)), 1.0);
-}`
-}
-
-export function composeFS_GLSL_SM() {
-  return `#version 300 es
-precision highp float;
-uniform sampler2D u_hdr;
-uniform sampler2D u_sm;
-uniform vec4 u_tone;
-in vec2 v_uv;
-out vec4 o;
-void main() {
-  vec2 uv = vec2(v_uv.x, 1.0 - v_uv.y);
-  float d = texture(u_sm, uv).r; // DEBUG4: the compose reads the shadow map directly
-  o = vec4(vec3(d), 1.0);
 }`
 }
 

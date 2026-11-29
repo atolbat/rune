@@ -9,7 +9,7 @@
 import { createWebGpuRenderer, createWebGL2Renderer } from '../../dist/rune.esm.js?v=227'
 import { createLightFrame, lightOrthoVP, createFrequencyArena, mat4LookAt, mat4Multiply, mat4Perspective } from '../../dist/rune-kit.esm.js?v=227'
 import { cube } from '../../dist/rune.esm.js?v=227'
-import { shadowDepthShadersGL, shadowDepthWGSL, meshShadersGL, meshShadersWG, composeFS_GLSL, composeFS_GLSL_SM, composeWGSL } from './shaders.js?v=227'
+import { shadowDepthShadersGL, shadowDepthWGSL, meshShadersGL, meshShadersWG, composeFS_GLSL, composeWGSL } from './shaders.js?v=227'
 
 const MODE_NAMES = { webgl2: 'WebGL2', webgpu: 'WebGPU' }
 const PARAMS = new URLSearchParams(location.search)
@@ -283,6 +283,16 @@ function wire(renderer, canvas, seq) {
           }
         }
         window.__runeShadowDump = { w: N, h: N, data: dump }
+        const dump2 = new Uint8Array(N * N)
+        for (let y = 0; y < N; y++) {
+          const sy = Math.min(hd.height - 1, Math.round((y + 0.5) * step))
+          for (let x = 0; x < N; x++) {
+            const sx = Math.min(hd.width - 1, Math.round((x + 0.5) * step))
+            const i = (sy * hd.width + sx) * 4
+            dump2[y * N + x] = hd.data[i] ?? 0
+          }
+        }
+        window.__runeHdrDump = { w: N, h: N, data: dump2 }
         shell.log.info(`shadow dump ready ${N}²`)
       } catch (e) {
         shell.log.error(`probe failed: ${e instanceof Error ? e.message : String(e)}`)

@@ -92,7 +92,12 @@ async function drive(mode) {
     return d ? Array.from(d.data) : null
   })
   if (dump) writePNG(`/tmp/render/shadowmap-${mode}.png`, 128, 128, dump)
-  console.log(`=== ${mode}: badge=${badge} shot=${shot.length}B errors=${pageErrors.length} sink=${sinkErrs.length} dump=${dump ? dump.length : 'none'}`)
+  const hdrDump = await page.evaluate(() => {
+    const d = window.__runeHdrDump
+    return d ? Array.from(d.data) : null
+  })
+  if (hdrDump) writePNG(`/tmp/render/hdrdump-${mode}.png`, 128, 128, hdrDump)
+  console.log(`=== ${mode}: badge=${badge} shot=${shot.length}B errors=${pageErrors.length} sink=${sinkErrs.length} dump=${dump ? dump.length : 'none'} hdr=${hdrDump ? hdrDump.length : 'none'}`)
   for (const e of pageErrors.slice(0, 8)) console.log('   ERR:', e.slice(0, 700))
   for (const e of sinkErrs.slice(0, 8)) console.log('   SINKERR:', e.slice(0, 500))
   console.log('   log tail:', log.split('\n').slice(-6).join(' | ').slice(0, 600))
