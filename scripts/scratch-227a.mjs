@@ -50,7 +50,7 @@ async function drive(mode) {
     const html = await page.content()
     console.log('   NO #backend; body head:', html.slice(0, 400))
   }
-  await page.waitForTimeout(2500)
+  await page.waitForTimeout(13000)
   const log = await page.evaluate(() => document.querySelector('#log-list')?.textContent ?? '')
   const dbg = await page.evaluate(() => JSON.stringify(window.__runeDebug ?? null))
   console.log('   DBG ' + dbg)

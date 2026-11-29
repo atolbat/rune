@@ -29,7 +29,9 @@ export function shadowDepthWGSL() {
 @group(0) @binding(0) var<uniform> u: U;
 @vertex
 fn vsMain(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
-  return u.u_mvp * vec4<f32>(position, 1.0);
+  var p = u.u_mvp * vec4<f32>(position, 1.0);
+  p.z = (p.z + p.w) * 0.5;
+  return p;
 }
 @fragment
 fn fsMain(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
@@ -46,13 +48,16 @@ layout(location=1) in vec3 normal;
 layout(location=2) in vec3 acolor;
 uniform mat4 u_mvp;
 uniform mat4 u_shadowMat;
+uniform vec4 u_mode; // x = the normal-offset scale
 out vec3 v_normal;
 out vec3 v_albedo;
 out vec4 v_shadow;
 void main() {
   v_normal = normal;
   v_albedo = acolor;
-  v_shadow = u_shadowMat * vec4(position, 1.0);
+  // normal-offset: sample the shadow map from a point lifted off the surface
+  // along its normal — kills slope acne without a huge constant bias
+  v_shadow = u_shadowMat * vec4(position + normal * u_mode.x, 1.0);
   gl_Position = u_mvp * vec4(position, 1.0);
 }`,
     fragment: `#version 300 es
@@ -111,9 +116,12 @@ struct VSOut {
 fn vsMain(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) acolor: vec3<f32>) -> VSOut {
   var out: VSOut;
   out.pos = u.u_mvp * vec4<f32>(position, 1.0);
+  // the GL-style clip-z → the WG clip range [0,w]: otherwise WG clips the
+  // front half of the frustum and the window depth diverges from GL's
+  out.pos.z = (out.pos.z + out.pos.w) * 0.5;
   out.normal = normal;
   out.albedo = acolor;
-  out.shadow = u.u_shadowMat * vec4<f32>(position, 1.0);
+  out.shadow = u.u_shadowMat * vec4<f32>(position + normal * u.u_mode.x, 1.0);
   return out;
 }
 
@@ -121,14 +129,17 @@ fn vsMain(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @loc
 fn fsMain(vin: VSOut) -> @location(0) vec4<f32> {
   let s = vin.shadow.xyz / vin.shadow.w;
   var lit = 1.0;
-  if (s.x > 0.0 && s.x < 1.0 && s.y > 0.0 && s.y < 1.0 && s.z < 1.0) {
+  // both backends now share the GL depth convention (the WG vertex remaps
+  // clip z): window depth = (NDC z + 1) / 2, matching the stored pos.z
+  let sz = s.z * 0.5 + 0.5;
+  if (s.x > 0.0 && s.x < 1.0 && s.y > 0.0 && s.y < 1.0 && sz < 1.0) {
     var sum = 0.0;
     let r = u.u_mode.w;
     for (var dy = -1; dy <= 1; dy = dy + 1) {
       for (var dx = -1; dx <= 1; dx = dx + 1) {
         let off = vec2<f32>(f32(dx), f32(dy)) * u.u_mode.y * r;
         let d = textureSampleLevel(u_shadowMap, u_shadowSamp, s.xy + off, 0.0);
-        sum = sum + select(1.0, 0.0, s.z - u.u_mode.z > d);
+        sum = sum + select(1.0, 0.0, sz - u.u_mode.z > d.r);
       }
     }
     lit = sum / 9.0;

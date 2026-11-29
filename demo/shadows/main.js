@@ -158,14 +158,17 @@ function wire(renderer, canvas, seq) {
   const freq = createFrequencyArena()
   const sun = createLightFrame(freq, 'sun')
   sun.setColor(1.0, 0.92, 0.75, 0.3)
-  sun.setParams(1 / SHADOW_SIZE, 0.006, 1, 1.2)
+  sun.setParams(1 / SHADOW_SIZE, 0.0015, 1, 1.2)
   const lightDirOut = new Float32Array(4)
   const lightColOut = new Float32Array(4)
   const lightMvpOut = new Float32Array(16)
   const lightVP = new Float32Array(16)
 
   const attrs = { position: { data: scene.positions, size: 3 }, normal: { data: scene.normals, size: 3 }, acolor: { data: scene.colors, size: 3 } }
-  const modeVec = new Float32Array([0, 1 / SHADOW_SIZE, 0.006, 1.2])
+  // u_mode: x = the normal-offset scale (≈1.5 shadow-map texels in world
+  // units), y = the shadow-map texel, z = the constant depth bias, w = the
+  // PCF radius
+  const modeVec = new Float32Array([0.03, 1 / SHADOW_SIZE, 0.0015, 1.2])
 
   const readVec = (slot, out) => {
     for (let i = 0; i < 4; i++) out[i] = freq.frame.readFloat(slot, i)
@@ -216,9 +219,9 @@ function wire(renderer, canvas, seq) {
     time += ctx.dt
     // the sun arcs high enough for long readable shadows
     const la = time * 0.18
-    const dx = Math.cos(la) * 0.75
-    const dy = 1.0
-    const dz = Math.sin(la) * 0.75
+    const dx = Math.cos(la) * 0.8
+    const dy = 0.85
+    const dz = Math.sin(la) * 0.8
     sun.setDir(dx, dy, dz)
     lightOrthoVP(lightVP, -dx, -dy, -dz, 0, 1, 0, 10, 0.5, 45)
     sun.setShadowMat(lightVP)
