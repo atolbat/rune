@@ -66,9 +66,9 @@ function writePNG(path, w, h, gray) {
   writeFileSync(path, png)
 }
 
-async function drive(mode) {
+async function drive(mode, extra = '') {
   errors.length = 0
-  await page.goto(`http://localhost:${port}/demo/shadows/index.html?mode=${mode}&v=227${process.env.SPLIT === '1' ? '&split=1' : ''}`, { waitUntil: 'load' })
+  await page.goto(`http://localhost:${port}/demo/shadows/index.html?mode=${mode}&v=227${process.env.SPLIT === '1' ? '&split=1' : ''}${extra}`, { waitUntil: 'load' })
   try {
     await page.waitForSelector('#backend', { timeout: 10000 })
   } catch {
@@ -178,6 +178,23 @@ const ok = m => m.shotLen > 5000 && m.pageErrors === 0 && m.sinkErrs === 0 && m.
 console.log(ok(gl) ? 'GATE GL: OK' : 'GATE GL: FAIL')
 console.log(wg.audit.ok ? 'GATE WGSL: OK' : 'GATE WGSL: FAIL')
 console.log(`WG leg (informational, the SwiftShader present-death): shot=${wg.shotLen}B probe=${wg.probeOk}`)
-process.exitCode = ok(gl) && wg.audit.ok ? 0 : 1
+// THE TECH LADDER (Task 227j): TECHS=pcss,vsm,csm drives each technique on
+// both backends — the harness gates (zero errors, non-blank shot, no boot
+// failure) stay strict; the probe bands are informational here (the CSM
+// atlas re-lays the map out, the fixed probe pixels change meaning)
+const TECHS = (process.env.TECHS ?? '').split(',').map(x => x.trim()).filter(Boolean)
+let techsOk = true
+for (const t of TECHS) {
+  const extra = t === 'taa' ? '&taa=1' : (t === 'csmdebug' ? '&tech=csm&debug=cascade' : `&tech=${t}`)
+  const wgt = await drive('webgpu', extra)
+  const glt = await drive('webgl2', extra)
+  const okT = m => m.shotLen > 5000 && m.pageErrors === 0 && m.sinkErrs === 0
+  // the WG shot is 3076B in-container (the documented present-death) —
+  // the WG leg gates on zero errors + the audit, never on the shot size
+  const good = okT(glt) && wgt.audit.ok && wgt.pageErrors === 0 && wgt.sinkErrs === 0
+  techsOk = techsOk && good
+  console.log(`GATE TECH ${t}: ${good ? 'OK' : 'FAIL'} (gl shot=${glt.shotLen}B errs=${glt.pageErrors}/${glt.sinkErrs} probe=${glt.probeOk} · wg audit=${wgt.audit.ok} shot=${wgt.shotLen}B)`)
+}
+process.exitCode = ok(gl) && wg.audit.ok && techsOk ? 0 : 1
 await browser.close()
 server.close()
