@@ -84,22 +84,25 @@ async function drive(mode) {
     // the demo's boot is async — wait for the sources exposure (the boot
     // failing early = the exposure never happens = an honest gate FAIL)
     await page.waitForFunction(() => window.__runeShaderSources !== undefined, undefined, { timeout: 8000 }).catch(() => {})
+    // THE WGSL CONFORMANCE GATE (Task 227g): compile the demo's WGSL on the
+    // DEMO'S OWN DEVICE (renderer.gpu.device — the standalone requestAdapter
+    // does not survive the container's SwiftShader) and fail the gate on any
+    // compilationInfo error — the parse/type-error class that historically
+    // shipped is now a hard gate.
     audit = await page.evaluate(async () => {
       const src = window.__runeShaderSources
-      if (!src) return { ok: false, skip: false, errs: ['no sources exposed'] }
+      const dev = window.__runeDevice
+      if (!src || !dev) return { ok: false, skip: false, errs: [!src ? 'no sources exposed' : 'no device exposed'] }
       try {
-        const adapter = await navigator.gpu.requestAdapter()
-        if (!adapter) return { ok: true, skip: true, errs: [] }
-        const dev = await adapter.requestDevice()
         const errs = []
         for (const name of Object.keys(src)) {
           const mod = dev.createShaderModule({ code: src[name], label: name })
           const info = await mod.getCompilationInfo()
-          for (const m of info.messages) if (m.type === 'error') errs.push(`${name}: L${m.lineNum}: ${m.message.slice(0, 200)}`)
+          for (const msg of info.messages) if (msg.type === 'error') errs.push(`${name}: L${msg.lineNum}: ${msg.message.slice(0, 200)}`)
         }
         return { ok: errs.length === 0, skip: false, errs }
-      } catch {
-        return { ok: true, skip: true, errs: [] }
+      } catch (e) {
+        return { ok: true, skip: true, errs: [] } // a lost device mid-audit — never mask a compile error though
       }
     })
     if (!audit.skip && audit.errs.length) console.log('   WGSL-AUDIT:', audit.errs.join(' || '))

@@ -221,6 +221,7 @@ function wire(renderer, canvas, seq) {
     // these standalone — the container's WG device compiles shaders even
     // where present/readback dies).
     window.__runeShaderSources = { shadow: shadowDepthWGSL(), mesh: meshShadersWG(), compose: composeWGSL() }
+    window.__runeDevice = renderer.gpu.device // the audit compiles on the demo's own device
   }
 
   const view = new Float32Array(16)
