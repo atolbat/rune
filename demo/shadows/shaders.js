@@ -86,8 +86,6 @@ void main() {
     }
     lit = sum / 9.0;
   }
-  vec3 n = normalize(v_normal);
-  float nl = max(dot(n, normalize(u_lightDir.xyz)), 0.0);
   vec3 color = v_albedo * (u_lightCol.rgb * nl * lit + u_lightCol.a * vec3(0.9, 0.95, 1.0));
   o = vec4(color, 1.0);
 }`,
@@ -182,6 +180,6 @@ fn fsMain(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
   let hdr = textureSampleLevel(u_hdr, u_hdrSamp, uv, 0.0).rgb * u.u_tone.x;
   let x = clamp(hdr, vec3<f32>(0.0), vec3<f32>(1.0e5));
   let aces = clamp((x * (2.51 * x + vec3<f32>(0.03))) / (x * (2.43 * x + vec3<f32>(0.59)) + vec3<f32>(0.14)), vec3<f32>(0.0), vec3<f32>(1.0));
-  return pow(aces, vec3<f32>(1.0 / 2.2));
+  return vec4<f32>(pow(aces, vec3<f32>(1.0 / 2.2)), 1.0);
 }`
 }

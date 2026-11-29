@@ -168,7 +168,7 @@ function wire(renderer, canvas, seq) {
   // u_mode: x = the normal-offset scale (≈1.5 shadow-map texels in world
   // units), y = the shadow-map texel, z = the constant depth bias, w = the
   // PCF radius
-  const modeVec = new Float32Array([0.03, 1 / SHADOW_SIZE, 0.0015, 1.2])
+  const modeVec = new Float32Array([0, 1 / SHADOW_SIZE, 0.0025, 1.2])
 
   const readVec = (slot, out) => {
     for (let i = 0; i < 4; i++) out[i] = freq.frame.readFloat(slot, i)
@@ -223,7 +223,7 @@ function wire(renderer, canvas, seq) {
     const dy = 0.85
     const dz = Math.sin(la) * 0.8
     sun.setDir(dx, dy, dz)
-    lightOrthoVP(lightVP, -dx, -dy, -dz, 0, 1, 0, 10, 0.5, 45)
+    lightOrthoVP(lightVP, -dx, -dy, -dz, 0, 1, 0, 16, 0.5, 45)
     sun.setShadowMat(lightVP)
     modeVec[1] = 1 / SHADOW_SIZE
 
@@ -234,6 +234,10 @@ function wire(renderer, canvas, seq) {
     mat4Perspective(proj, Math.PI / 4, ctx.aspect, 0.1, 100)
     mat4Multiply(vp, proj, view)
 
+    if (globalThis.__loggedMvp !== true) {
+      globalThis.__loggedMvp = true
+      shell.log.info('lightVP[0..7]=' + Array.from(lightVP.slice(0, 8)).map(v => v.toFixed(3)).join(','))
+    }
     record(shadowCapture)
     record(meshCapture, { mvp: vp })
     record(composeCmd)
@@ -259,6 +263,20 @@ function wire(renderer, canvas, seq) {
         }
         window.__runeProbe = p
         shell.log.info(`probe ${JSON.stringify(p)}`)
+        // the encoder's ground truth: 128² grayscale downsample of the map
+        const N = 128
+        const step = sh.width / N
+        const dump = new Uint8Array(N * N)
+        for (let y = 0; y < N; y++) {
+          const sy = Math.min(sh.height - 1, Math.round((y + 0.5) * step))
+          for (let x = 0; x < N; x++) {
+            const sx = Math.min(sh.width - 1, Math.round((x + 0.5) * step))
+            const i = (sy * sh.width + sx) * 4
+            dump[y * N + x] = sh.data[i] ?? 0
+          }
+        }
+        window.__runeShadowDump = { w: N, h: N, data: dump }
+        shell.log.info(`shadow dump ready ${N}²`)
       } catch (e) {
         shell.log.error(`probe failed: ${e instanceof Error ? e.message : String(e)}`)
       }

@@ -3,6 +3,8 @@
  *  a non-blank canvas, and the boot log lines (the surfaces + the rolling
  *  cursor). */
 import { join, resolve } from 'node:path'
+import { deflateSync } from 'node:zlib'
+import { writeFileSync } from 'node:fs'
 import { chromium } from 'playwright'
 import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
@@ -41,6 +43,29 @@ page.on('console', m => console.log('  [console]', m.type(), m.text().slice(0, 3
 page.on('pageerror', e => { errors.push(e.message); console.log('  [pageerror]', String(e).slice(0, 400)) })
 page.on('requestfailed', r => console.log('  [reqfail]', r.url().slice(-80), r.failure()?.errorText))
 
+function writePNG(path, w, h, gray) {
+  const crcTable = []
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1); crcTable[n] = c >>> 0 }
+  const crc = buf => { let c = 0xffffffff; for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0 }
+  const chunk = (type, data) => {
+    const len = Buffer.alloc(4); len.writeUInt32BE(data.length)
+    const td = Buffer.concat([Buffer.from(type), data])
+    const cb = Buffer.alloc(4); cb.writeUInt32BE(crc(td))
+    return Buffer.concat([len, td, cb])
+  }
+  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 0
+  const raw = Buffer.alloc((w + 1) * h)
+  for (let y = 0; y < h; y++) {
+    raw[y * (w + 1)] = 0
+    for (let x = 0; x < w; x++) raw[y * (w + 1) + 1 + x] = gray[y * w + x]
+  }
+  const png = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', ihdr), chunk('IDAT', deflateSync(raw)), chunk('IEND', Buffer.alloc(0)),
+  ])
+  writeFileSync(path, png)
+}
+
 async function drive(mode) {
   errors.length = 0
   await page.goto(`http://localhost:${port}/demo/shadows/index.html?mode=${mode}&v=227${process.env.SPLIT === '1' ? '&split=1' : ''}`, { waitUntil: 'load' })
@@ -61,7 +86,12 @@ async function drive(mode) {
   const badge = await page.textContent('#backend')
   const shot = await page.locator('#canvas').screenshot({ path: `/tmp/render/shadows-${mode}.png` })
   const pageErrors = errors.filter(e => !/favicon/.test(e))
-  console.log(`=== ${mode}: badge=${badge} shot=${shot.length}B errors=${pageErrors.length}`)
+  const dump = await page.evaluate(() => {
+    const d = window.__runeShadowDump
+    return d ? Array.from(d.data) : null
+  })
+  if (dump) writePNG(`/tmp/render/shadowmap-${mode}.png`, 128, 128, dump)
+  console.log(`=== ${mode}: badge=${badge} shot=${shot.length}B errors=${pageErrors.length} dump=${dump ? dump.length : 'none'}`)
   for (const e of pageErrors.slice(0, 8)) console.log('   ERR:', e.slice(0, 700))
   console.log('   log tail:', log.split('\n').slice(-6).join(' | ').slice(0, 600))
   return { shotLen: shot.length, pageErrors: pageErrors.length }
