@@ -8,12 +8,13 @@ import {
   createTransientPool,
   createUniformArena,
   derive,
+  pickSampleCount,
   signal,
   writerView,
   OpCode,
 } from '@rune/core'
 import { createUploadScheduler, streamTexture } from '@rune/core'
-import type { UploadScheduler, UploadSchedulerOptions, TextureUpload, TransientPool } from '@rune/core'
+import type { UploadScheduler, UploadSchedulerOptions, TextureFormat, TextureUpload, TransientPool } from '@rune/core'
 import type { TextureHandle } from '@rune/webgl2'
 import type { LiveCommand, ReadableSignal } from '@rune/core'
 import { compileDrawSpec, createCompileContext, createExecutor, createRealGL } from '@rune/webgl2'
@@ -24,6 +25,7 @@ import {
   applyBuiltins,
   createPassBuiltins,
   scanBuiltins,
+  surfaceFormatToGl,
   withTarget,
 } from './surface.ts'
 import type { PassOptions, Surface, SurfaceOptions } from './surface.ts'
@@ -351,6 +353,11 @@ export interface WebGL2RendererOptions {
    *  path, byte-identical call sequences (the driver-bug insurance
    *  kill-switch: no code change needed to disable the tier in the field). */
   readonly multiDraw?: boolean
+  /** Task 227 — THE ROLLING CURSOR (the GL twin): arena slots per uniform
+   *  field, rotated per record (1 = the legacy fixed slot). The Draw op's
+   *  spare payload word carries the ring index; the executor uploads the
+   *  slot the record wrote. See WebGpuRendererOptions.drawRing. */
+  readonly drawRing?: number
 }
 
 const DEFAULT_CLEAR = { color: [0.07, 0.08, 0.11, 1] as const, depth: 1 }
@@ -392,7 +399,7 @@ export function createWebGL2Renderer(options: WebGL2RendererOptions): WebGL2Rend
     : (options.journal !== undefined ? withJournal(rawGl, options.journal) : rawGl)
 
   const arena = createUniformArena(64 * 1024)
-  const ctx = createCompileContext(arena, 'codegen')
+  const ctx = createCompileContext(arena, 'codegen', options.drawRing ?? 1)
   const segments = createSegmentStore(256)
   const clears = [options.clear ?? DEFAULT_CLEAR]
   const executor = createExecutor({
@@ -544,7 +551,35 @@ export function createWebGL2Renderer(options: WebGL2RendererOptions): WebGL2Rend
     const height = surfaceOptions.height ?? 512
     const depth = surfaceOptions.depth ?? false
     const color = surfaceOptions.color ?? (options.clear ?? DEFAULT_CLEAR).color
-    const textureId = gl.createTexture(width, height)
+    // Task 227 — THE SURFACE FORMAT: the canonical id maps onto the GL
+    // storage format ('rgba16float' — the HDR chain's currency rides
+    // EXT_color_buffer_float's RGBA16F; the FBO completeness check is the
+    // honest capability probe, as always on GL).
+    const formatGl = surfaceOptions.format !== undefined
+      ? surfaceFormatToGl(surfaceOptions.format)
+      : 'rgba8'
+    if (formatGl === undefined) {
+      throw new Error(`rune: surface — format '${surfaceOptions.format}' has no WebGL2 surface path (the supported set: rgba8unorm, rgba16float, rgba32float, r32float)`)
+    }
+    const formatName = surfaceOptions.format ?? 'rgba8unorm'
+    const textureId = gl.createTexture(width, height, { format: formatGl })
+    // Task 227 — MRT: the extra color attachments (their own formats —
+    // typically rgba16float twins of attachment 0).
+    const extraColors = surfaceOptions.colors ?? []
+    if (extraColors.length > 3) {
+      gl.deleteTexture(textureId)
+      throw new Error(`rune: surface — ${extraColors.length} extra color attachments exceeds the 4-target MRT contract (attachment 0 + 3)`)
+    }
+    const extraTextureIds: number[] = []
+    for (const extraFormat of extraColors) {
+      const extraGl = surfaceFormatToGl(extraFormat)
+      if (extraGl === undefined) {
+        gl.deleteTexture(textureId)
+        for (const extraTextureId of extraTextureIds) gl.deleteTexture(extraTextureId)
+        throw new Error(`rune: surface — MRT format '${extraFormat}' has no WebGL2 surface path (the supported set: rgba8unorm, rgba16float, rgba32float, r32float)`)
+      }
+      extraTextureIds.push(gl.createTexture(width, height, { format: extraGl }))
+    }
     // Task 215 (A6 — the depth-reuse harvest): the surface's depth as a
     // SAMPLEABLE DEPTH_COMPONENT32F texture — the color pass's depth
     // survives the pass for the late downsample (needs depth: true; the
@@ -558,15 +593,27 @@ export function createWebGL2Renderer(options: WebGL2RendererOptions): WebGL2Rend
     // pass boundary LEAVING the target — GL resolves DEPTH too, so the
     // harvest texture rides free here (the documented WG asymmetry: the
     // WG spec has no depth resolve and refuses the combo).
-    const samples = surfaceOptions.samples !== undefined && surfaceOptions.samples > 1 ? surfaceOptions.samples : 1
+    // Task 227 — THE SAMPLE-COUNT HONESTY: the request clamps to the
+    // context's MAX_SAMPLES ladder (GL genuinely supports 2x where the
+    // driver reports it — unlike WebGPU's {1, 4} spec vocabulary).
+    const requestedSamples = surfaceOptions.samples !== undefined && surfaceOptions.samples > 1 ? surfaceOptions.samples : 1
+    const samples = pickSampleCount(requestedSamples, gl.supportedSampleCounts())
     // Task 197: the depth precision axis passes through (16 default / 24 /
     // 32-float — the Hi-Z parity anchor; see GLFacade.createTarget).
-    const targetId = gl.createTarget(textureId, width, height, depth, color, surfaceOptions.depthBits, depthTextureId, samples)
+    const targetId = gl.createTarget(textureId, width, height, depth, color, surfaceOptions.depthBits, depthTextureId, samples, extraTextureIds)
     let surfaceDisposed = false
+    const textures = [
+      { textureId, width, height },
+      ...extraTextureIds.map(extraTextureId => ({ textureId: extraTextureId, width, height })),
+    ]
+    const formats: readonly TextureFormat[] = [formatName, ...extraColors]
     const result: Surface<CompiledCommand> = {
       targetId,
       texture: { textureId, width, height },
+      ...(textures.length > 1 ? { textures } : {}),
+      ...(surfaceOptions.format !== undefined || extraColors.length > 0 ? { formats } : {}),
       ...(depthTextureId !== undefined ? { depthTextureId } : {}),
+      ...(samples !== requestedSamples || samples > 1 ? { samples } : {}),
       width,
       height,
       pass: (fragment: string, passOptions: PassOptions = {}) =>
@@ -575,6 +622,7 @@ export function createWebGL2Renderer(options: WebGL2RendererOptions): WebGL2Rend
         withTarget(command, targetId, captureOptions.clear !== false),
       // Task 80: readback — synchronous readPixels via the facade (row flip —
       // inside the facade); outside — the unified SurfaceRead contract (RGBA8, top-down).
+      // Task 227: a float target reads RGBA/FLOAT natively and converts.
       read: () => {
         if (surfaceDisposed) {
           return Promise.reject(new Error('rune: surface.read() after dispose — the surface is already released'))
@@ -590,6 +638,7 @@ export function createWebGL2Renderer(options: WebGL2RendererOptions): WebGL2Rend
         surfaceDisposed = true
         gl.deleteTarget(targetId)
         gl.deleteTexture(textureId)
+        for (const extraTextureId of extraTextureIds) gl.deleteTexture(extraTextureId)
         if (depthTextureId !== undefined) gl.deleteTexture(depthTextureId)
       },
     }

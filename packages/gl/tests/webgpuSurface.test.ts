@@ -133,13 +133,17 @@ describe('surface/pass — WebGPU', () => {
     renderer.stop()
   })
 
-  it('a second input in a WebGPU pass — a clear v1 error', async () => {
+  it('a pass feeding a name the WGSL never declares — a loud error (the Task-227 multi-input law)', async () => {
     const { renderer } = await setup()
     const a = renderer.surface({ width: 32, height: 32 })
     const b = renderer.surface({ width: 32, height: 32 })
+    // Task 227 — the v1 one-input restriction is lifted (an MRT compose
+    // pass reads every attachment in ONE pass); what stays LOUD is a
+    // declared-but-unfed texture: the bind group's id→binding alignment
+    // would silently shift.
     expect(() => renderer.pass(PRESENT_WGSL, {
       inputs: { u_a: a.texture, u_b: b.texture },
-    })).toThrow(/a single texture input/)
+    })).toThrow(/not fed: u_src/)
     renderer.stop()
   })
 

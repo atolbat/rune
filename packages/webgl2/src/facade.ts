@@ -316,7 +316,19 @@ export interface GLFacade {
      *  pass-boundary LEAVING the target and before any readback. Default
      *  1. */
     samples?: number,
+    /** Task 227 — MRT: the EXTRA color attachments (attachment 1..N-1) —
+     *  caller-owned texture ids (createTexture), same size as attachment
+     *  0. The FBO attaches COLOR_ATTACHMENT1..N, bindTarget issues
+     *  drawBuffers over the full list; the MSAA twins resolve per
+     *  attachment. Max 3 extras (4 attachments total). */
+    extraColorTextureIds?: readonly number[],
   ): number
+  /** Task 227 — the SAMPLE-COUNT HONESTY: the sample counts this context's
+   *  MAX_SAMPLES report grants (powers of two, 1 first). WebGL2 core
+   *  guarantees MAX_SAMPLES ≥ 4; 2x shows up on some drivers — unlike
+   *  WebGPU, GL genuinely supports it. Callers clamp through
+   *  pickSampleCount(requested, supportedSampleCounts()). */
+  supportedSampleCounts(): readonly number[]
   /** Switch the target: 0 = the canvas. clear — clear the target with its color
    *  (ignored for the canvas: BeginPass clears the canvas). */
   bindTarget(targetId: number, clear: boolean): void

@@ -99,6 +99,7 @@ export type {
 
 export type { Surface, SurfaceOptions, PassOptions, TextureRef } from './surface.ts'
 
+export { surfaceFormatToGl } from './surface.ts'
 export { show } from './scene.ts'
 export type { Show, ShowOptions } from './scene.ts'
 

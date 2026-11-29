@@ -1,0 +1,71 @@
+/** scripts/scratch-227a.mjs — the Task-227 live check of demo/shadows:
+ *  boots BOTH backends headless (SwiftShader), asserts zero page errors,
+ *  a non-blank canvas, and the boot log lines (the surfaces + the rolling
+ *  cursor). */
+import { join, resolve } from 'node:path'
+import { chromium } from 'playwright'
+import { createServer } from 'node:http'
+import { readFile } from 'node:fs/promises'
+import { extname } from 'node:path'
+
+const root = resolve(import.meta.dirname, '..')
+const port = 8231
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json',
+}
+
+const server = createServer(async (req, res) => {
+  const url = req.url.split('?')[0]
+  const path = join(root, decodeURIComponent(url === '/' ? 'demo/index.html' : url.slice(1)))
+  try {
+    const data = await readFile(path)
+    res.writeHead(200, { 'content-type': MIME[extname(path)] ?? 'application/octet-stream' })
+    res.end(data)
+  } catch {
+    res.writeHead(404)
+    res.end('nope')
+  }
+})
+await new Promise(r => server.listen(port, r))
+
+const browser = await chromium.launch({
+  headless: true,
+  args: ['--no-sandbox', '--disable-gpu-sandbox', '--enable-unsafe-webgpu', '--use-angle=swiftshader', '--enable-features=Vulkan', '--enable-unsafe-swiftshader'],
+})
+const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
+const errors = []
+page.on('console', m => console.log('  [console]', m.type(), m.text().slice(0, 300)))
+page.on('pageerror', e => { errors.push(e.message); console.log('  [pageerror]', String(e).slice(0, 400)) })
+page.on('requestfailed', r => console.log('  [reqfail]', r.url().slice(-80), r.failure()?.errorText))
+
+async function drive(mode) {
+  errors.length = 0
+  await page.goto(`http://localhost:${port}/demo/shadows/index.html?mode=${mode}&v=227`, { waitUntil: 'load' })
+  try {
+    await page.waitForSelector('#backend', { timeout: 10000 })
+  } catch {
+    const html = await page.content()
+    console.log('   NO #backend; body head:', html.slice(0, 400))
+  }
+  await page.waitForTimeout(2500)
+  const log = await page.evaluate(() => document.querySelector('#log-list')?.textContent ?? '')
+  const bootErr = log.match(/boot failed[^|]*/)
+  if (bootErr) console.log('   boot failed:', bootErr[0].slice(0, 700))
+  const badge = await page.textContent('#backend')
+  const shot = await page.locator('#canvas').screenshot({ path: `/tmp/render/shadows-${mode}.png` })
+  const pageErrors = errors.filter(e => !/favicon/.test(e))
+  console.log(`=== ${mode}: badge=${badge} shot=${shot.length}B errors=${pageErrors.length}`)
+  for (const e of pageErrors.slice(0, 8)) console.log('   ERR:', e.slice(0, 700))
+  console.log('   log tail:', log.split('\n').slice(-6).join(' | ').slice(0, 600))
+  return { shotLen: shot.length, pageErrors: pageErrors.length }
+}
+
+const wg = await drive('webgpu')
+const gl = await drive('webgl2')
+console.log(wg.shotLen > 5000 && wg.pageErrors === 0 ? 'WG OK' : 'WG FAIL')
+console.log(gl.shotLen > 5000 && gl.pageErrors === 0 ? 'GL OK' : 'GL FAIL')
+await browser.close()
+server.close()

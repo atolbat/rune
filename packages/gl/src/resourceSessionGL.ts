@@ -151,6 +151,7 @@ export function createResourceSessionGL(raw: GLFacade, journal: ResourceJournal)
     // ─── Derived state: pass-through raw ids, WITHOUT the journal ─────────
     createProgram: (vertex, fragment) => raw.createProgram(vertex, fragment),
     useProgram: programId => raw.useProgram(programId),
+    supportedSampleCounts: () => raw.supportedSampleCounts(),
     createBuffer: (data, usage) => raw.createBuffer(data, usage),
     bindVertexBuffer: (bufferId, location, size, stride, byteOffset, divisor) => raw.bindVertexBuffer(bufferId, location, size, stride, byteOffset, divisor),
     // Task 140 — the diagnostic readback: a frame op, passthrough.

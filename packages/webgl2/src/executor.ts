@@ -103,6 +103,9 @@ export function createExecutor(options: GLExecutorOptions): GLExecutor {
   const batchInstances = new Int32Array(MAX_BATCH)
   let batchCommand: CompiledCommand | undefined
   let batchLen = 0
+  // Task 227 — the batch's ring index (same command + same slot = one
+  // uniform state; a different slot flushes the run)
+  let batchRing = 0
   // Task 187 — THE INDEXED RUN: a maximal sequence of consecutive Draw ops
   // of the SAME indexed command (count > 0, instances > 0). The members
   // share ONE element buffer (created lazily at member 0's prologue — the
@@ -115,6 +118,8 @@ export function createExecutor(options: GLExecutorOptions): GLExecutor {
   let batchElemsCommand: CompiledCommand | undefined
   let batchElemsLen = 0
   let batchElemsTwoByte = false
+  // Task 227 — the indexed run's ring index (the arrays twin)
+  let batchElemsRing = 0
 
   function flushBatch(): void {
     if (batchLen === 0) { batchCommand = undefined; return }
@@ -161,7 +166,10 @@ export function createExecutor(options: GLExecutorOptions): GLExecutor {
     for (const command of commands) submitProgram(command)
     for (let at = 0; at < view.count; at++) {
       const op = view.op[at]
-      if (op === 2) drawCommand(commands[view.a[at]], view.c[at], view.d[at])
+      // Task 227 — the ROLLING CURSOR: the Draw op's spare payload word
+      // (b) carries the ring index — the executor uploads and consumes the
+      // slot the record wrote (0 = the legacy fixed slot).
+      if (op === 2) drawCommand(commands[view.a[at]], view.c[at], view.d[at], view.b[at])
       else {
         // Task 169/187: a non-Draw op ends the runs FIRST — their pending
         // draws were recorded for the state/target as they stood
@@ -199,7 +207,7 @@ export function createExecutor(options: GLExecutorOptions): GLExecutor {
     lastBlend = ''
   }
 
-  function drawCommand(command: CompiledCommand | undefined, count: number, instances: number): void {
+  function drawCommand(command: CompiledCommand | undefined, count: number, instances: number, ringIndex = 0): void {
     if (command === undefined) return
     const rich = command as CompiledCommand & {
       state: { depthTest: string; depthWrite: boolean; depthKey: string; cull: string; frontFace: 'cw' | 'ccw'; blend: { src: string; dst: string; equation: string } | null; blendKey: string }
@@ -225,7 +233,11 @@ export function createExecutor(options: GLExecutorOptions): GLExecutor {
     let batched = false
     if (multiDraw && count > 0 && instances > 0) {
       if (!indexed) {
-        if (command === batchCommand && batchLen < MAX_BATCH) {
+        // Task 227 — the batch absorbs same-command members ONLY when the
+        // ring index matches: a different slot carries DIFFERENT uniforms,
+        // and the run's prologue-once discipline would draw member 2 with
+        // member 1's values.
+        if (command === batchCommand && ringIndex === batchRing && batchLen < MAX_BATCH) {
           batchCounts[batchLen] = count
           batchInstances[batchLen] = instances
           batchLen++
@@ -236,6 +248,7 @@ export function createExecutor(options: GLExecutorOptions): GLExecutor {
         flushBatchElems()
         flushBatch()
         batchCommand = command
+        batchRing = ringIndex
         batchCounts[0] = count
         batchInstances[0] = instances
         batchLen = 1
@@ -243,7 +256,8 @@ export function createExecutor(options: GLExecutorOptions): GLExecutor {
         // fall through to the prologue ONCE — for the whole run; the draw
         // itself stays PENDING in the batch (flushBatch emits it)
       } else if (multiDrawElemsFn !== undefined && rich.indices !== undefined) {
-        if (command === batchElemsCommand && batchElemsLen < MAX_BATCH) {
+        // Task 227 — the ring index joins the indexed run's absorb law too.
+        if (command === batchElemsCommand && ringIndex === batchElemsRing && batchElemsLen < MAX_BATCH) {
           batchElemsCounts[batchElemsLen] = count
           batchElemsInstances[batchElemsLen] = instances
           batchElemsLen++
@@ -254,6 +268,7 @@ export function createExecutor(options: GLExecutorOptions): GLExecutor {
         flushBatch()
         flushBatchElems()
         batchElemsCommand = command
+        batchElemsRing = ringIndex
         batchElemsCounts[0] = count
         batchElemsInstances[0] = instances
         batchElemsLen = 1
@@ -282,7 +297,7 @@ export function createExecutor(options: GLExecutorOptions): GLExecutor {
       lastProgram = richPrologue.programId!
     }
     applyState(richPrologue)
-    uploadUniforms(richPrologue)
+    uploadUniforms(richPrologue, ringIndex)
     for (let s = 0; s < richPrologue.samplers.length; s++) {
       const sampler = richPrologue.samplers[s]
       gl.bindTexture(sampler.textureId, sampler.unit)
@@ -396,25 +411,31 @@ export function createExecutor(options: GLExecutorOptions): GLExecutor {
     }
   }
 
-  function uploadUniforms(command: CompiledCommand & { programId?: number }): void {
+  function uploadUniforms(command: CompiledCommand & { programId?: number }, ringIndex = 0): void {
     const rich = command as CompiledCommand & {
       programId?: number
-      fields: Array<{ name: string; type: string; slot: { base: number; size: number; dirty: boolean }; view?: Float32Array }>
+      // Task 227 — the ROLLING CURSOR: `slots` is the field's ring (length
+      // = the compile context's drawRing; position 0 = the legacy slot).
+      // `views` caches a Float32Array window per slot (the Task-165 shape,
+      // one dimension deeper).
+      fields: Array<{ name: string; type: string; slots: Array<{ base: number; size: number; dirty: boolean }>; views?: (Float32Array | undefined)[] }>
     }
     for (let f = 0; f < rich.fields.length; f++) {
       const field = rich.fields[f]
-      if (!field.slot.dirty) continue
+      const slot = field.slots[ringIndex] ?? field.slots[0]!
+      if (!slot.dirty) continue
       // Task 165 — the slice-view twin of the WG executor's Task-145 cache:
       // the arena window is a compile-time constant of the field, but the
       // subarray allocated a fresh TypedArray view object per field per draw
       // (a 20-command × 5-field scene = 6000 view objects/second of pure GC
       // churn). The view is cached on the field — the arena's backing buffer
       // is created once and never reallocated.
-      if (field.view === undefined) {
-        field.view = arena.buffer.subarray(field.slot.base, field.slot.base + field.slot.size)
+      if (field.views === undefined) field.views = new Array(field.slots.length)
+      if (field.views[ringIndex] === undefined) {
+        field.views[ringIndex] = arena.buffer.subarray(slot.base, slot.base + slot.size)
       }
-      setByType(rich.programId!, field.name, field.type, field.view)
-      field.slot.dirty = false
+      setByType(rich.programId!, field.name, field.type, field.views[ringIndex]!)
+      slot.dirty = false
     }
   }
 
@@ -435,14 +456,18 @@ export function createExecutor(options: GLExecutorOptions): GLExecutor {
         programId?: number
         bufferIds?: number[]
         elementId?: number
-        fields: Array<{ slot: { dirty: boolean } }>
+        fields: Array<{ slots: Array<{ dirty: boolean }> }>
       }
       rich.programId = undefined
       rich.bufferIds = undefined
       // Task 180 — the element buffer dies with the restored context; the
       // next indexed draw re-creates it lazily (the program/buffer twin).
       rich.elementId = undefined
-      for (let f = 0; f < rich.fields.length; f++) rich.fields[f].slot.dirty = true
+      // Task 227 — every ring slot is stale after a context restore.
+      for (let f = 0; f < rich.fields.length; f++) {
+        const slots = rich.fields[f].slots
+        for (let s = 0; s < slots.length; s++) slots[s]!.dirty = true
+      }
     }
     // The per-frame state mirrors (lastProgram & co.) reset at beginPass of
     // every frame — nothing to do here.

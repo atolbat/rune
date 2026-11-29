@@ -11,6 +11,7 @@ import { createGpuGpuTimer } from './gpuTimer.ts'
 import type { GpuTimer } from '@rune/core'
 import { GPU_FORMATS } from './formats.ts'
 import type { TextureFormat, TextureFormatId } from '@rune/core'
+import { WEBGPU_SAMPLE_COUNTS, halfBitsToFloat } from '@rune/core'
 
 /** A canvas of any type (HTML or Offscreen). We avoid a circular dependency
  *  on @rune/gl, so the type is local and structurally compatible. */
@@ -181,7 +182,21 @@ export async function createRealGPU(
     msaaDepthView: GPUTextureView | null
     msaaDepthTexture: GPUTexture | null
     samples: number
+    /** Task 227 — MRT: the EXTRA color attachments (1..N-1): the caller's
+     *  own texture views + their 4x MSAA twins (null on 1x targets). The
+     *  pass's colorAttachments array walks [view, ...extraViews]; the
+     *  resolve walks [view, ...extraViews] as resolveTargets. Caller-owned
+     *  textures — deleteTarget never touches them (deleteTexture does). */
+    extraViews: readonly GPUTextureView[]
+    extraMsaaViews: readonly (GPUTextureView | null)[]
+    /** Task 227 — the extra attachments' MSAA textures themselves (the
+     *  deleteTarget destroy list — the twins are facade-owned, exactly
+     *  like the attachment-0 twin). */
+    extraMsaaTextures: readonly GPUTexture[]
   }>()
+  /** Task 227 — the EXTRA color texture ids per target (MRT): the readback
+   *  and the diagnostics channel (attachment 0 stays the target's own). */
+  const targetExtraTextureIds = new Map<number, readonly number[]>()
   let nextTextureId = 1
   let nextTargetId = 1
   let nextTextureViewId = 1_000_000 // separate the namespace from textureId (1, 2, 3...)
@@ -271,6 +286,11 @@ export async function createRealGPU(
   // bindTarget owns this flag exactly like passHasDepth; the variant
   // cache keys by (sampleType × depth-presence × target format).
   let currentTargetFormat: GPUTextureFormat | null = null // null — unknown yet (treat as the canvas format)
+  // Task 227 — MRT: the EXTRA attachments' formats (the pipeline variant's
+  // fifth axis: a fragment stage writes ALL the pass's color attachments,
+  // and the GPURenderPipeline's targets array must carry a matching format
+  // per attachment). Empty on the canvas and the single-target passes.
+  let currentTargetExtraFormats: GPUTextureFormat[] = []
   // Task 215 (A6) — the CURRENT pass's depth attachment format (the
   // pipeline variant's fourth axis — see setPipelineVariant). bindTarget
   // owns it; the canvas's own depth attachments are depth24plus.
@@ -768,7 +788,7 @@ export async function createRealGPU(
     // rgba32float on devices without 'float32-filterable'). Eagerly built
     // WITH depth (the canvas default — depth24plus); the depth-less,
     // non-canvas-format and non-depth24plus twins stay lazy.
-    record.variants.set(`float|1|${format}|1|depth24plus`, buildPipeline(record, 'float', true, format, 1, 'depth24plus'))
+    record.variants.set(`float|1|${format}|1|depth24plus`, buildPipeline(record, 'float', true, [format], 1, 'depth24plus'))
   }
 
   /** Task 69: build a pipeline for a specific texture binding sampleType.
@@ -787,7 +807,9 @@ export async function createRealGPU(
     // Task 196 — the fragment target format of the CURRENT pass (the
     // canvas format pre-196, always; now the pass's own color attachment
     // format — an r32float z-tile, an HDR surface, the canvas).
-    targetFormat: GPUTextureFormat,
+    // Task 227 — MRT: the FULL list (attachment 0 + the extras) — the
+    // pipeline's targets array carries a format per attachment.
+    targetFormats: readonly GPUTextureFormat[],
     // Task 198 — the pass's sample count (1 everywhere except the MSAA
     // canvas; a pipeline's multisample.count MUST equal the pass's).
     samples = 1,
@@ -898,15 +920,18 @@ export async function createRealGPU(
         // Task 196: the target format of the PASS this pipeline is bound
         // in (the canvas format for target 0 — the pre-196 behavior; the
         // target texture's own format otherwise).
-        targets: [{
+        // Task 227 — MRT: ONE entry per color attachment (the fragment
+        // stage's @location(i) outputs land here); the same blend desc
+        // applies to every attachment (the write-all shape).
+        targets: targetFormats.map(targetFormat => ({
           format: targetFormat,
           // Task 122: the equation follows the desc (absent = 'add'); the
-          // facade BlendEquation names ARE the GPUBlendOperation names.
+          // facade BlendFactor dictionary matches GPUBlendFactor one-to-one.
           blend: desc.blend === undefined || desc.blend === false ? undefined : {
             color: { srcFactor: desc.blend.src as GPUBlendFactor, dstFactor: desc.blend.dst as GPUBlendFactor, operation: (desc.blend.equation ?? 'add') as GPUBlendOperation },
             alpha: { srcFactor: desc.blend.src as GPUBlendFactor, dstFactor: desc.blend.dst as GPUBlendFactor, operation: (desc.blend.equation ?? 'add') as GPUBlendOperation },
           },
-        }],
+        })),
       },
       primitive: {
         // Task 167 — the topology mapping twin: 'lines'/'points' were
@@ -1002,16 +1027,21 @@ export async function createRealGPU(
     // Task 196: the pass's own color format; unknown (null) only before
     // the first bindTarget — the canvas format is the safe default.
     const targetFormat = currentTargetFormat ?? format
+    // Task 227 — MRT: the pass's FULL color-format list (attachment 0 +
+    // the extra attachments) — the pipeline's targets array must carry a
+    // format per attachment, and the variant key must separate an MRT
+    // pass from its single-target twin.
+    const targetFormats: readonly GPUTextureFormat[] = [targetFormat, ...currentTargetExtraFormats]
     // Task 215 (A6): the pass's own DEPTH format — depth24plus (the canvas
     // default) or depth32float (the z tile / the harvest surface)
     const depthFormat = currentDepthFormat ?? 'depth24plus'
     // Task 198: × the pass's SAMPLE COUNT — the MSAA canvas (4x) and the
     // 1x targets (the r32f z tile, the 1x surfaces) need separate
     // pipeline twins; multisample.count is part of compatibility.
-    const key = `${variant}|${passHasDepth ? 1 : 0}|${targetFormat}|${passSamples}|${depthFormat}`
+    const key = `${variant}|${passHasDepth ? 1 : 0}|${targetFormats.join(',')}|${passSamples}|${depthFormat}`
     let pipeline = record.variants.get(key)
     if (pipeline === undefined) {
-      pipeline = buildPipeline(record, variant, passHasDepth, targetFormat, passSamples, depthFormat)
+      pipeline = buildPipeline(record, variant, passHasDepth, targetFormats, passSamples, depthFormat)
       record.variants.set(key, pipeline)
     }
     if (pipeline === currentPipeline) return
@@ -1332,9 +1362,25 @@ export async function createRealGPU(
     color: readonly [number, number, number, number],
     depthTextureId?: number,
     samples?: number,
+    extraColorTextureIds?: readonly number[],
   ): number {
     const record = textureRecords[textureId]
     if (record === undefined) throw new Error(`rune: createTarget — texture ${textureId} not found`)
+    // Task 227 — MRT: the extra color attachments. Same size as the
+    // attachment-0 texture, caller-owned (createTexture), distinct ids.
+    const extraIds = extraColorTextureIds ?? []
+    if (extraIds.length > 3) {
+      throw new Error(`rune: createTarget — ${extraIds.length} extra color attachments exceeds the 4-target MRT contract (attachment 0 + 3)`)
+    }
+    const extraViews: GPUTextureView[] = []
+    for (const extraId of extraIds) {
+      const extra = textureRecords[extraId]
+      if (extra === undefined) throw new Error(`rune: createTarget — extra color texture ${extraId} not found`)
+      if (extra.width !== record.width || extra.height !== record.height) {
+        throw new Error(`rune: createTarget — extra color texture ${extraId} (${extra.width}x${extra.height}) does not match attachment 0 (${record.width}x${record.height})`)
+      }
+      extraViews.push(extra.view)
+    }
     // Task 220 — THE MSAA SURFACE: 4x (or 1x). The multisampled pass
     // renders into the 4x twins below and RESOLVES into the caller's own
     // texture (the resolveTarget of the color attachment — the resolve
@@ -1355,6 +1401,8 @@ export async function createRealGPU(
     let msaaColorView: GPUTextureView | null = null
     let msaaDepthTexture: GPUTexture | null = null
     let msaaDepthView: GPUTextureView | null = null
+    const extraMsaaViews: (GPUTextureView | null)[] = []
+    const extraMsaaTextures: GPUTexture[] = []
     if (targetSamples > 1) {
       msaaColorTexture = device.createTexture({
         size: [targetWidth, targetHeight],
@@ -1363,6 +1411,20 @@ export async function createRealGPU(
         usage: GPUTextureUsage.RENDER_ATTACHMENT,
       })
       msaaColorView = msaaColorTexture.createView()
+      // Task 227 — the extra attachments' 4x twins (one per MRT attachment,
+      // the pass's resolveTargets walk them in attachment order; the
+      // textures themselves ride the target's destroy list).
+      for (const extraId of extraIds) {
+        const extra = textureRecords[extraId]!
+        const twin = device.createTexture({
+          size: [targetWidth, targetHeight],
+          format: extra.format,
+          sampleCount: targetSamples,
+          usage: GPUTextureUsage.RENDER_ATTACHMENT,
+        })
+        extraMsaaTextures.push(twin)
+        extraMsaaViews.push(twin.createView())
+      }
       if (depth) {
         msaaDepthTexture = device.createTexture({
           size: [targetWidth, targetHeight],
@@ -1420,8 +1482,20 @@ export async function createRealGPU(
       msaaDepthView,
       msaaDepthTexture,
       samples: targetSamples,
+      extraViews,
+      extraMsaaViews,
+      extraMsaaTextures,
     })
+    targetExtraTextureIds.set(id, extraIds)
     return id
+  }
+
+  /** Task 227 — the sample-count honesty: WebGPU's spec vocabulary is
+   *  EXACTLY {1, 4} (createTexture validates against it; a `samples: 2`
+   *  surface is a validation storm on every adapter — the forest phone
+   *  log). Callers clamp through pickSampleCount. */
+  function supportedSampleCounts(): readonly number[] {
+    return WEBGPU_SAMPLE_COUNTS
   }
 
   function bindTarget(targetId: number, clear: boolean): void {
@@ -1454,6 +1528,14 @@ export async function createRealGPU(
     currentTargetFormat = targetId === 0
       ? format
       : (textureRecords[targets.get(targetId)?.textureId ?? -1]?.format ?? format)
+    // Task 227 — MRT: the extra attachments' formats ride the same axis
+    // (read off the target's own extra texture ids, in attachment order).
+    const extraIdsNow = targetId === 0 ? [] : (targetExtraTextureIds.get(targetId) ?? [])
+    const extraFormats: GPUTextureFormat[] = []
+    for (const extraId of extraIdsNow) {
+      extraFormats.push(textureRecords[extraId]?.format ?? format)
+    }
+    currentTargetExtraFormats = extraFormats
     // Task 215 (A6) — the pass's DEPTH attachment format, the fourth variant
     // axis: the canvas's own depth attachments are depth24plus (the 1x and
     // the 4x twins), a target's is its record's (the internal depth24plus
@@ -1471,6 +1553,10 @@ export async function createRealGPU(
     let storeOp: GPUStoreOp = 'store'
     let depthAttachment: GPURenderPassDepthStencilAttachment | undefined
     let clearValue: GPUColor
+    // Task 227 — MRT: the extra color attachments of the CURRENT pass
+    // (the canvas and single-target passes leave it empty — the shared
+    // declaration resets it at every bindTarget).
+    let targetExtraColorViews: GPURenderPassColorAttachment[] = []
     if (targetId === 0) {
       // Task 219 — THE CANVAS-PASS LAW: see the guard's declaration. The
       // count resets at every submit (a NEW frame's present cycle begins).
@@ -1566,6 +1652,19 @@ export async function createRealGPU(
           depthStoreOp: 'store',
         } : undefined
       }
+      // Task 227 — MRT: the extra attachments ride the SAME clear/load/
+      // store discipline as attachment 0 (the write-all shape — a
+      // per-attachment load policy is a future axis). The MSAA legs get
+      // their own 4x twins with per-attachment resolve targets.
+      const extraColorViews: GPURenderPassColorAttachment[] = []
+      for (let e = 0; e < target.extraViews.length; e++) {
+        const extraView = target.extraViews[e]
+        const extraMsaaView = target.extraMsaaViews[e] ?? null
+        extraColorViews.push(extraMsaaView !== null
+          ? { view: extraMsaaView, resolveTarget: extraView, clearValue, loadOp, storeOp }
+          : { view: extraView, clearValue, loadOp, storeOp })
+      }
+      targetExtraColorViews = extraColorViews
     }
     pass = encoder.beginRenderPass({
       colorAttachments: [{
@@ -1574,7 +1673,7 @@ export async function createRealGPU(
         clearValue,
         loadOp,
         storeOp,
-      }],
+      }, ...targetExtraColorViews],
       depthStencilAttachment: depthAttachment,
     })
     // Task 172 — the pass's depth presence drives the pipeline variant (see
@@ -1788,6 +1887,21 @@ export async function createRealGPU(
   // formats are swizzled. Full parity with the GL facade (readPixels +
   // flip): data[0..3] — the top-left pixel on BOTH backends.
 
+  // Task 227 — the float-readback helpers: the bytes-per-pixel the readback
+  // contract covers (null = an honest refusal), the f32→u8 clamp (HDR
+  // values fold into the RGBA8 SurfaceRead shape) — and the fp16 bit
+  // decode comes from core's own codec (the same bits WebGPU wrote).
+  function readbackBytesPerPixel(format: string): 4 | 8 | 16 | null {
+    if (format === 'rgba16float') return 8
+    if (format === 'rgba32float') return 16
+    if (format === 'rgba8unorm' || format === 'rgba8unorm-srgb' || format === 'bgra8unorm' || format === 'bgra8unorm-srgb') return 4
+    return null
+  }
+  function clampByte(v: number): number {
+    if (v !== v) return 0 // NaN → 0 (a poisoned texel must not poison the read)
+    return Math.max(0, Math.min(255, Math.round(v * 255)))
+  }
+
   function readTargetPixels(targetId: number): Promise<Uint8Array> {
     return new Promise<Uint8Array>((resolve, reject) => {
       if (targetId === 0) {
@@ -1824,7 +1938,18 @@ export async function createRealGPU(
         // post-compute state, in submit order.
         closeComputePass()
         encoder ??= device.createCommandEncoder()
-        const rowBytes = w * 4
+        // Task 227 — THE FORMAT-AWARE READBACK: 8-bit formats copy 4 B/px
+        // (the legacy shape); the float targets (rgba16float — the HDR
+        // chain's currency) copy their NATIVE bytes and convert to the
+        // unified RGBA8 SurfaceRead contract afterwards (half16→f32→
+        // clamp→u8; core's own bit codec — no DOM decode). The non-RGBA
+        // readback shapes stay honestly out of the contract.
+        const readbackBpp = readbackBytesPerPixel(record.format)
+        if (readbackBpp === null) {
+          reject(new Error(`rune: readTargetPixels — format '${record.format}' has no readback contract (the SurfaceRead shape covers 8-bit RGBA/BGRA and float RGBA targets)`))
+          return
+        }
+        const rowBytes = w * readbackBpp
         const bytesPerRow = Math.ceil(rowBytes / 256) * 256 // WebGPU alignment
         const buffer = device.createBuffer({
           size: bytesPerRow * h,
@@ -1837,16 +1962,47 @@ export async function createRealGPU(
         )
         // The BGRA→RGBA swizzle is needed for canvas formats (bgra8unorm on most platforms).
         const swizzle = record.format === 'bgra8unorm' || record.format === 'bgra8unorm-srgb'
+        const halfRow = readbackBpp === 8
+        const floatRow = readbackBpp === 8 || readbackBpp === 16
+        const srcRowWords = rowBytes >> 2
         submit()
         void buffer.mapAsync(GPUMapMode.READ).then(
           () => {
             try {
               const mapped = new Uint8Array(buffer.getMappedRange())
-              const out = new Uint8Array(rowBytes * h)
+              const out = new Uint8Array(w * 4 * h)
+              const mappedWords = new Uint32Array(mapped.buffer, mapped.byteOffset, (bytesPerRow * h) >> 2)
+              const srcWords = new Float32Array(mapped.buffer, mapped.byteOffset, mappedWords.length)
               for (let y = 0; y < h; y++) {
                 const src = y * bytesPerRow
-                const dst = y * rowBytes
-                if (swizzle) {
+                const srcW = y * srcRowWords
+                const dst = y * w * 4
+                if (floatRow) {
+                  for (let x = 0; x < w; x++) {
+                    const dst4 = x * 4
+                    let r: number, g: number, bl: number, a: number
+                    if (halfRow) {
+                      // rgba16float: 4 fp16 lanes = 2 LE u32 words per pixel
+                      // — word0 = (G << 16) | R, word1 = (A << 16) | B.
+                      const packed0 = mappedWords[srcW + x * 2]!
+                      const packed1 = mappedWords[srcW + x * 2 + 1]!
+                      r = halfBitsToFloat(packed0 & 0xffff)
+                      g = halfBitsToFloat(packed0 >>> 16)
+                      bl = halfBitsToFloat(packed1 & 0xffff)
+                      a = halfBitsToFloat(packed1 >>> 16)
+                    } else {
+                      const w4 = x * 4
+                      r = srcWords[srcW + w4]!
+                      g = srcWords[srcW + w4 + 1]!
+                      bl = srcWords[srcW + w4 + 2]!
+                      a = srcWords[srcW + w4 + 3]!
+                    }
+                    out[dst + dst4] = clampByte(r)
+                    out[dst + dst4 + 1] = clampByte(g)
+                    out[dst + dst4 + 2] = clampByte(bl)
+                    out[dst + dst4 + 3] = clampByte(a)
+                  }
+                } else if (swizzle) {
                   for (let x = 0; x < rowBytes; x += 4) {
                     out[dst + x] = mapped[src + x + 2]! // B → R
                     out[dst + x + 1] = mapped[src + x + 1]! // G
@@ -1957,7 +2113,10 @@ export async function createRealGPU(
     // texture stays the CALLER's own — deleteTexture's business).
     target.msaaColorTexture?.destroy()
     target.msaaDepthTexture?.destroy()
+    // Task 227 — the MRT attachments' twins ride the same destroy list.
+    for (const twin of target.extraMsaaTextures) twin.destroy()
     targets.delete(targetId)
+    targetExtraTextureIds.delete(targetId)
   }
 
   let facadeDisposed = false
@@ -2428,6 +2587,7 @@ export async function createRealGPU(
     configure,
     resize,
     setCanvasClearColor,
+    supportedSampleCounts,
     createTexture,
     texSubImage2D,
     copyExternalImageToTexture,

@@ -134,11 +134,12 @@ export function withJournal(gl: GLFacade, journal: Journal): GLFacade {
         gl.multiDrawElementsInstanced?.(mode, elementBufferId, counts, instanceCounts, offsets, drawcount, twoByte),
     } : {}),
     // Task 197: depthBits rides the op (absent = the historical 16).
-    createTarget: (textureId, width, height, depth, color, depthBits, depthTextureId) => {
-      const id = gl.createTarget(textureId, width, height, depth, color, depthBits, depthTextureId)
-      journal.record({ kind: 'createTarget', id, textureId, width, height, depth, color, ...(depthBits !== undefined ? { depthBits } : {}), ...(depthTextureId !== undefined ? { depthTextureId } : {}) })
+    createTarget: (textureId, width, height, depth, color, depthBits, depthTextureId, samples, extraColorTextureIds) => {
+      const id = gl.createTarget(textureId, width, height, depth, color, depthBits, depthTextureId, samples, extraColorTextureIds)
+      journal.record({ kind: 'createTarget', id, textureId, width, height, depth, color, ...(depthBits !== undefined ? { depthBits } : {}), ...(depthTextureId !== undefined ? { depthTextureId } : {}), ...(extraColorTextureIds !== undefined && extraColorTextureIds.length > 0 ? { mrt: [...extraColorTextureIds] } : {}) })
       return id
     },
+    supportedSampleCounts: () => gl.supportedSampleCounts(),
     bindTarget: (targetId, clear) => gl.bindTarget(targetId, clear),
     // Task 80: readback — a READ, not a declaration: not journaled (like
     // frame ops §9.5 P3 — no replay needed, the result lives for one call).

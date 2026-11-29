@@ -395,7 +395,22 @@ export interface GPUFacade {
      *  has no depth resolve — the A6 harvest cannot ride a multisampled
      *  target). Default 1. */
     samples?: number,
+    /** Task 227 — MRT: the EXTRA color attachments (attachment 1..N-1) —
+     *  texture ids created by createTexture, all the same size as the
+     *  attachment-0 texture. The pass writes ALL of them; the pipeline's
+     *  fragment stage keys on the per-attachment format list. The caller's
+     *  attachment-0 texture stays the first argument (the compatibility
+     *  path — undefined = the classic single-target). */
+    extraColorTextureIds?: readonly number[],
   ): number
+  /** Task 227 — the SAMPLE-COUNT HONESTY: the sample counts this backend's
+   *  spec vocabulary admits for render targets. WebGPU is a spec law, not
+   *  a probe: [1, 4] — createTexture({ sampleCount: 2 }) is a validation
+   *  error on EVERY adapter ("The sample count (2) of the texture is not
+   *  supported", the forest phone log). Callers clamp through
+   *  pickSampleCount(requested, supportedSampleCounts()) before creating
+   *  MSAA resources. */
+  supportedSampleCounts(): readonly number[]
   /** Sets the CANVAS clear color + depth value (target 0) — what a
    *  bindTarget(0, clear=true) pass writes before drawing. Renderer-level
    *  init state (like configure), not a tape op: the unified renderer calls

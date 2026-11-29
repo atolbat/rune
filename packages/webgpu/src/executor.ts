@@ -88,6 +88,9 @@ export function createGpuExecutor(options: GpuExecutorOptions): GpuTapeExecutor 
   const runArgs = new Uint32Array(MAX_BATCH * 4) // [vertexCount, instanceCount, firstVertex, firstInstance] × members
   let runCommand: RichWgpuCommand | undefined
   let runLen = 0
+  // Task 227 — the run's ring index (same command + same slice = one
+  // uniform state; a different slice flushes the run)
+  let runRing = 0
   // Task 187 — THE INDEXED RUN: the 5-word record twin
   // ([indexCount, instanceCount, firstIndex, baseVertex, firstInstance] ×
   // members — the last three always 0: one shared index buffer, every
@@ -95,6 +98,8 @@ export function createGpuExecutor(options: GpuExecutorOptions): GpuTapeExecutor 
   const runIndexedArgs = new Uint32Array(MAX_BATCH * 5)
   let runIndexedCommand: RichWgpuCommand | undefined
   let runIndexedLen = 0
+  // Task 227 — the indexed run's ring index (the arrays twin)
+  let runIndexedRing = 0
 
   function flushRun(): void {
     if (runLen === 0) { runCommand = undefined; return }
@@ -149,7 +154,10 @@ export function createGpuExecutor(options: GpuExecutorOptions): GpuTapeExecutor 
     for (let at = 0; at < view.count; at++) {
       const op = view.op[at]
       if (op === 1) { flushRunIndexed(); flushRun(); beginPass() }
-      else if (op === 2) drawCommand(commands[view.a[at]] as RichWgpuCommand, view.c[at], view.d[at])
+      // Task 227 — the ROLLING CURSOR: the Draw op's spare payload word
+      // (b) carries the ring index — the executor binds the slice the
+      // record wrote through the dynamic offset (0 = the legacy slice).
+      else if (op === 2) drawCommand(commands[view.a[at]] as RichWgpuCommand, view.b[at], view.c[at], view.d[at])
       else if (op === 3) { flushRunIndexed(); flushRun(); gpu.endPass() }
       else if (op === 4) { flushRunIndexed(); flushRun(); gpu.bindTarget(view.a[at], view.b[at] === 1) }
     }
@@ -215,17 +223,57 @@ export function createGpuExecutor(options: GpuExecutorOptions): GpuTapeExecutor 
       members = 0
       loneView = undefined
     }
+    // Task 227 — the ROLLING CURSOR drain: a command may carry SEVERAL
+    // dirty slots (the shadow record + the main record of one frame). The
+    // walk flattens (command, slot) pairs into the SAME merge discipline
+    // (adjacent 256-aligned windows coalesce — the ring's slices are
+    // contiguous by construction, so one command's dirty ring usually
+    // lands as ONE merged upload).
     for (const command of dirty) {
+      const slots = command.dirtySlots
+      const offsets = command.sliceOffsets
+      const ringCount = offsets.length
+      const actualBytes = Math.min(command.uniformBytes ?? command.sliceBytes, command.sliceBytes)
+      if (slots !== undefined && ringCount > 1) {
+        // the ring path: every dirty slot is its own window
+        for (let idx = 0; idx < ringCount; idx++) {
+          if (slots[idx] !== 1) continue
+          const offset = offsets[idx]!
+          if (command.sliceViews === undefined) command.sliceViews = new Array(ringCount)
+          if (command.sliceViews[idx] === undefined) {
+            command.sliceViews[idx] = arena.bytes.subarray(offset, offset + actualBytes)
+          }
+          const view = command.sliceViews[idx]!
+          slots[idx] = 0
+          const w = Math.ceil(view.length / 256) * 256
+          if (members > 0 && offset - to < 256) {
+            if (w > window) window = w
+            if (offset + view.length > to) to = offset + view.length
+            members++
+          } else {
+            flushRun()
+            from = offset
+            to = offset + view.length
+            window = w
+            members = 1
+            loneView = view
+          }
+        }
+        command.uploadQueued = false
+        command.needsUpload = false
+        continue
+      }
       // Upload — the actual uniform bytes (without the slice's trailing padding
       // up to dynamic-offset granularity): writeBuffer allows a multiple-of-4
       // size, the shader reads exactly as much as declared in the struct.
       // The subarray view is cached on the command (the slice window is
       // constant per command — no per-frame view allocation).
       if (command.sliceView === undefined) {
-        const bytes = Math.min(command.uniformBytes ?? command.sliceBytes, command.sliceBytes)
-        command.sliceView = arena.bytes.subarray(command.sliceOffset, command.sliceOffset + bytes)
+        command.sliceView = arena.bytes.subarray(command.sliceOffset, command.sliceOffset + actualBytes)
       }
       command.needsUpload = false
+      command.uploadQueued = false
+      if (slots !== undefined) slots.fill(0)
       const offset = command.sliceOffset
       const bytes = command.sliceView.length
       const w = Math.ceil(bytes / 256) * 256
@@ -249,7 +297,7 @@ export function createGpuExecutor(options: GpuExecutorOptions): GpuTapeExecutor 
     gpu.beginPass(0)
   }
 
-  function drawCommand(command: RichWgpuCommand | undefined, count: number, instances: number): void {
+  function drawCommand(command: RichWgpuCommand | undefined, ringIndex: number, count: number, instances: number): void {
     if (command === undefined) return
     // Task 180/187 — an INDEXED command's run membership: it joins the
     // INDEXED run (its own state — the two runs never mix). On the
@@ -263,7 +311,10 @@ export function createGpuExecutor(options: GpuExecutorOptions): GpuTapeExecutor 
     let member0IndexedPending = false
     if (tierOn && count > 0 && instances > 0) {
       if (!indexed) {
-        if (command === runCommand && runLen < MAX_BATCH) {
+        // Task 227 — the run absorbs same-command members ONLY at the same
+        // ring index: a different slice carries DIFFERENT uniforms, and the
+        // prologue-once discipline would draw member 2 with member 1's values.
+        if (command === runCommand && ringIndex === runRing && runLen < MAX_BATCH) {
           if (multiFn !== undefined) {
             const b = runLen * 4
             runArgs[b] = count; runArgs[b + 1] = instances
@@ -276,6 +327,7 @@ export function createGpuExecutor(options: GpuExecutorOptions): GpuTapeExecutor 
         flushRunIndexed()
         flushRun()
         runCommand = command
+        runRing = ringIndex
         runArgs[0] = count; runArgs[1] = instances
         if (multiFn !== undefined) {
           // the multi shape keeps member 0 PENDING (flushRun emits it —
@@ -291,7 +343,7 @@ export function createGpuExecutor(options: GpuExecutorOptions): GpuTapeExecutor 
         // fall through to the prologue ONCE — for the whole run
       } else {
         // the INDEXED run (Task 187)
-        if (command === runIndexedCommand && runIndexedLen < MAX_BATCH) {
+        if (command === runIndexedCommand && ringIndex === runIndexedRing && runIndexedLen < MAX_BATCH) {
           if (multiIndexedFn !== undefined) {
             const b = runIndexedLen * 5
             runIndexedArgs[b] = count; runIndexedArgs[b + 1] = instances
@@ -306,6 +358,7 @@ export function createGpuExecutor(options: GpuExecutorOptions): GpuTapeExecutor 
         flushRun()
         flushRunIndexed()
         runIndexedCommand = command
+        runIndexedRing = ringIndex
         runIndexedArgs[0] = count; runIndexedArgs[1] = instances
         if (multiIndexedFn !== undefined) {
           // the multi shape: member 0 PENDING (flushRunIndexed emits it)
@@ -342,7 +395,9 @@ export function createGpuExecutor(options: GpuExecutorOptions): GpuTapeExecutor 
       command.pipelineReady = true
     }
     gpu.usePipeline(command.pipelineId)
-    gpu.bindUniforms(command.sliceOffset)
+    // Task 227 — the ROLLING CURSOR bind: the dynamic offset lands on the
+    // record's OWN slice (ring position 0 = the legacy fixed slice).
+    gpu.bindUniforms((command.sliceOffsets[ringIndex] ?? command.sliceOffset))
     // Task 193 (theory A): the bit-discard storage bind — after the uniforms,
     // before the vertex buffers (a deterministic prologue position; the
     // facade's bind is pass-scoped memoized, a same-command run repeats skip
@@ -394,10 +449,19 @@ interface RichWgpuCommand extends WgpuCommand {
   readonly textureIds: readonly number[]
   readonly sliceOffset: number
   readonly sliceBytes: number
+  /** Task 227 — the ROLLING CURSOR: one 256-aligned base per ring position
+   *  (length = the compile context's drawRing; position 0 IS sliceOffset). */
+  readonly sliceOffsets: readonly number[]
   /** Actual uniform bytes (upload without the slice's trailing padding). */
   readonly uniformBytes?: number
+  /** Task 227 — the per-slot dirty flags (the upload drain walks them). */
+  readonly dirtySlots?: Uint8Array
+  /** Task 227 — the "already in the pending queue" flag (the drain clears). */
+  uploadQueued?: boolean
   /** Cached view of the arena slice window (constant per command). */
   sliceView?: Uint8Array
+  /** Task 227 — cached views per ring slot (lazily built, one per position). */
+  sliceViews?: (Uint8Array | undefined)[]
   needsUpload: boolean
   pipelineReady: boolean
 }

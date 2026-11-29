@@ -3691,6 +3691,90 @@ var init_caps = __esm(() => {
   };
 });
 
+// packages/core/src/samples.ts
+function glSampleCountLadder(maxSamples) {
+  const counts = [1];
+  for (let s = 2;s <= maxSamples; s *= 2)
+    counts.push(s);
+  return counts;
+}
+function pickSampleCount(requested, supported) {
+  const want = requested > 1 ? Math.floor(requested) : 1;
+  let best = 1;
+  for (const s of supported) {
+    if (s <= want && s > best)
+      best = s;
+  }
+  return best;
+}
+var WEBGPU_SAMPLE_COUNTS;
+var init_samples = __esm(() => {
+  WEBGPU_SAMPLE_COUNTS = [1, 4];
+});
+
+// packages/core/src/halfFloat.ts
+function floatToHalfBits(value) {
+  const f32 = new Float32Array(1);
+  const i32 = new Int32Array(f32.buffer);
+  f32[0] = value;
+  const x = i32[0];
+  let bits = x >> 16 & 32768;
+  let m = x >> 12 & 2047;
+  const e = x >> 23 & 255;
+  if (e < 103)
+    return bits;
+  if (e > 142) {
+    if (e === 255) {
+      const fullMantissa = x & 8388607;
+      if (fullMantissa !== 0) {
+        const top = x >> 13 & 1023;
+        bits |= 31744 | (top !== 0 ? top : 512);
+      } else {
+        bits |= 31744;
+      }
+    } else {
+      bits |= 31744;
+    }
+    return bits;
+  }
+  if (e < 113) {
+    m |= 2048;
+    bits |= (m >> 114 - e) + (m >> 113 - e & 1);
+    return bits;
+  }
+  bits |= e - 112 << 10 | m >> 1;
+  bits += m & 1;
+  return bits;
+}
+function halfBitsToFloat(bits) {
+  const s = (bits & 32768) >> 15;
+  const e = (bits & 31744) >> 10;
+  const m = bits & 1023;
+  let out;
+  if (e === 0) {
+    out = m === 0 ? 0 : Math.pow(2, -24) * m;
+  } else if (e === 31) {
+    out = m === 0 ? Infinity : NaN;
+  } else {
+    out = Math.pow(2, e - 15) * (1 + m / 1024);
+  }
+  return s === 1 ? -out : out;
+}
+function float32ToHalf16(values) {
+  const out = new Uint16Array(values.length);
+  for (let i = 0;i < values.length; i++) {
+    out[i] = floatToHalfBits(values[i]);
+  }
+  return out;
+}
+function half16ToFloat32(bits) {
+  const out = new Float32Array(bits.length);
+  for (let i = 0;i < bits.length; i++) {
+    out[i] = halfBitsToFloat(bits[i]);
+  }
+  return out;
+}
+
 // packages/core/src/gpgpu.ts
 function createGpuScratch(floats) {
   if (!Number.isInteger(floats) || floats <= 0) {
@@ -7626,6 +7710,7 @@ __export(exports_src, {
   recordView: () => recordView,
   rayBoxes: () => rayBoxes,
   projectBox: () => projectBox,
+  pickSampleCount: () => pickSampleCount,
   parseTape: () => parseTape,
   packKey: () => packKey,
   normalizeTextureFormat: () => normalizeTextureFormat,
@@ -7634,8 +7719,13 @@ __export(exports_src, {
   hysteresisPolicy: () => hysteresisPolicy,
   hash01: () => hash01,
   hasSharedArrayBuffer: () => hasSharedArrayBuffer,
+  halfBitsToFloat: () => halfBitsToFloat,
+  half16ToFloat32: () => half16ToFloat32,
+  glSampleCountLadder: () => glSampleCountLadder,
   frustumVerdicts: () => frustumVerdicts,
   frustumPlanes: () => frustumPlanes,
+  floatToHalfBits: () => floatToHalfBits,
+  float32ToHalf16: () => float32ToHalf16,
   flatCull: () => flatCull,
   feedStride: () => feedStride,
   feedFieldSize: () => feedFieldSize,
@@ -7700,6 +7790,7 @@ __export(exports_src, {
   adoptStore: () => adoptStore,
   aabbOutsideFrustum: () => aabbOutsideFrustum,
   aabbInsideFrustum: () => aabbInsideFrustum,
+  WEBGPU_SAMPLE_COUNTS: () => WEBGPU_SAMPLE_COUNTS,
   TEXTURE_FORMATS: () => TEXTURE_FORMATS,
   SPHERE_OUTSIDE: () => SPHERE_OUTSIDE,
   SPHERE_INTERSECT: () => SPHERE_INTERSECT,
@@ -7737,6 +7828,7 @@ var init_src = __esm(() => {
   init_residency();
   init_caps();
   init_formats();
+  init_samples();
   init_gpgpu();
   init_noise();
   init_spatial();
@@ -7903,8 +7995,8 @@ function byLocation(a, b) {
 }
 // packages/webgl2/src/command.ts
 init_src();
-function createCompileContext(arena, mode = "codegen") {
-  return { arena, commands: [], mode, programs: new Map };
+function createCompileContext(arena, mode = "codegen", drawRing = 1) {
+  return { arena, commands: [], mode, programs: new Map, drawRing: Math.max(1, Math.floor(drawRing)) };
 }
 function compileDrawSpec(spec, ctx) {
   const reflection = reflectCached(spec, ctx);
@@ -7924,21 +8016,27 @@ function compileDrawSpec(spec, ctx) {
   const bindings = fields.map((field) => ({
     name: field.name,
     type: field.type,
-    slot: { offset: field.slot.base * 4, size: field.slot.size * 4 }
+    slot: { offset: field.slots[0].base * 4, size: field.slots[0].size * 4 }
   }));
   function toField(info) {
-    return { name: info.name, type: info.type, slot: ctx.arena.alloc(info.size) };
+    const slots = [];
+    for (let i = 0;i < ctx.drawRing; i++)
+      slots.push(ctx.arena.alloc(info.size));
+    return { name: info.name, type: info.type, slots };
   }
+  let recordCursor = 0;
   function record(props, frameCtx, writer) {
     command.lastProps = props;
+    const ringIndex = recordCursor % ctx.drawRing;
+    recordCursor = recordCursor + 1;
     for (const field of fields) {
       const value = resolve(spec.uniforms?.[field.name], props, frameCtx);
       if (value !== undefined)
-        ctx.arena.write(field.slot, value);
+        ctx.arena.write(field.slots[ringIndex], value);
     }
     const count = resolveNumber(spec.count, props, frameCtx);
     const instances = spec.instances === undefined ? 1 : resolveNumber(spec.instances, props, frameCtx);
-    writer.emit(OpCode.Draw, id, 0, count, instances);
+    writer.emit(OpCode.Draw, id, ringIndex, count, instances);
   }
   const command = {
     id,
@@ -8030,12 +8128,14 @@ function createExecutor(options) {
   const batchInstances = new Int32Array(MAX_BATCH);
   let batchCommand;
   let batchLen = 0;
+  let batchRing = 0;
   const batchElemsCounts = new Int32Array(MAX_BATCH);
   const batchElemsInstances = new Int32Array(MAX_BATCH);
   const batchElemsOffsets = new Int32Array(MAX_BATCH);
   let batchElemsCommand;
   let batchElemsLen = 0;
   let batchElemsTwoByte = false;
+  let batchElemsRing = 0;
   function flushBatch() {
     if (batchLen === 0) {
       batchCommand = undefined;
@@ -8072,7 +8172,7 @@ function createExecutor(options) {
     for (let at = 0;at < view.count; at++) {
       const op = view.op[at];
       if (op === 2)
-        drawCommand(commands[view.a[at]], view.c[at], view.d[at]);
+        drawCommand(commands[view.a[at]], view.c[at], view.d[at], view.b[at]);
       else {
         flushBatchElems();
         flushBatch();
@@ -8095,7 +8195,7 @@ function createExecutor(options) {
     lastFrontFace = "";
     lastBlend = "";
   }
-  function drawCommand(command, count, instances) {
+  function drawCommand(command, count, instances, ringIndex = 0) {
     if (command === undefined)
       return;
     const rich = command;
@@ -8103,7 +8203,7 @@ function createExecutor(options) {
     let batched = false;
     if (multiDraw && count > 0 && instances > 0) {
       if (!indexed) {
-        if (command === batchCommand && batchLen < MAX_BATCH) {
+        if (command === batchCommand && ringIndex === batchRing && batchLen < MAX_BATCH) {
           batchCounts[batchLen] = count;
           batchInstances[batchLen] = instances;
           batchLen++;
@@ -8112,12 +8212,13 @@ function createExecutor(options) {
         flushBatchElems();
         flushBatch();
         batchCommand = command;
+        batchRing = ringIndex;
         batchCounts[0] = count;
         batchInstances[0] = instances;
         batchLen = 1;
         batched = true;
       } else if (multiDrawElemsFn !== undefined && rich.indices !== undefined) {
-        if (command === batchElemsCommand && batchElemsLen < MAX_BATCH) {
+        if (command === batchElemsCommand && ringIndex === batchElemsRing && batchElemsLen < MAX_BATCH) {
           batchElemsCounts[batchElemsLen] = count;
           batchElemsInstances[batchElemsLen] = instances;
           batchElemsLen++;
@@ -8126,6 +8227,7 @@ function createExecutor(options) {
         flushBatch();
         flushBatchElems();
         batchElemsCommand = command;
+        batchElemsRing = ringIndex;
         batchElemsCounts[0] = count;
         batchElemsInstances[0] = instances;
         batchElemsLen = 1;
@@ -8146,7 +8248,7 @@ function createExecutor(options) {
       lastProgram = richPrologue.programId;
     }
     applyState(richPrologue);
-    uploadUniforms(richPrologue);
+    uploadUniforms(richPrologue, ringIndex);
     for (let s = 0;s < richPrologue.samplers.length; s++) {
       const sampler = richPrologue.samplers[s];
       gl.bindTexture(sampler.textureId, sampler.unit);
@@ -8209,17 +8311,20 @@ function createExecutor(options) {
       lastBlend = state.blendKey;
     }
   }
-  function uploadUniforms(command) {
+  function uploadUniforms(command, ringIndex = 0) {
     const rich = command;
     for (let f = 0;f < rich.fields.length; f++) {
       const field = rich.fields[f];
-      if (!field.slot.dirty)
+      const slot = field.slots[ringIndex] ?? field.slots[0];
+      if (!slot.dirty)
         continue;
-      if (field.view === undefined) {
-        field.view = arena.buffer.subarray(field.slot.base, field.slot.base + field.slot.size);
+      if (field.views === undefined)
+        field.views = new Array(field.slots.length);
+      if (field.views[ringIndex] === undefined) {
+        field.views[ringIndex] = arena.buffer.subarray(slot.base, slot.base + slot.size);
       }
-      setByType(rich.programId, field.name, field.type, field.view);
-      field.slot.dirty = false;
+      setByType(rich.programId, field.name, field.type, field.views[ringIndex]);
+      slot.dirty = false;
     }
   }
   function setByType(programId, name, type, values) {
@@ -8242,8 +8347,11 @@ function createExecutor(options) {
       rich.programId = undefined;
       rich.bufferIds = undefined;
       rich.elementId = undefined;
-      for (let f = 0;f < rich.fields.length; f++)
-        rich.fields[f].slot.dirty = true;
+      for (let f = 0;f < rich.fields.length; f++) {
+        const slots = rich.fields[f].slots;
+        for (let s = 0;s < slots.length; s++)
+          slots[s].dirty = true;
+      }
     }
     batchLen = 0;
     batchCommand = undefined;
@@ -8253,6 +8361,7 @@ function createExecutor(options) {
   return { run, invalidate };
 }
 // packages/webgl2/src/realGL.ts
+init_src();
 var ENUM = {
   RGBA8: 32856,
   RGBA16F: 34842,
@@ -8314,6 +8423,12 @@ function createRealGL(gl, onViewportHeal) {
     } catch {
       anisoMax = 1;
     }
+  }
+  let maxSamples = 4;
+  try {
+    maxSamples = Math.max(1, gl.getParameter(gl.MAX_SAMPLES) || 4);
+  } catch {
+    maxSamples = 4;
   }
   let parallelCompileExt = null;
   try {
@@ -8756,8 +8871,17 @@ function createRealGL(gl, onViewportHeal) {
     canvasHeight = height;
     gl.viewport(0, 0, width, height);
   }
-  function createTarget(textureId, width, height, depth2, color, depthBits, depthTextureId, samples) {
+  function createTarget(textureId, width, height, depth2, color, depthBits, depthTextureId, samples, extraColorTextureIds) {
     const targetSamples = samples !== undefined && samples > 1 ? samples : 1;
+    const extraIds = extraColorTextureIds ?? [];
+    if (extraIds.length > 3) {
+      throw new Error(`rune: createTarget — ${extraIds.length} extra color attachments exceeds the 4-target MRT contract (attachment 0 + 3)`);
+    }
+    for (const extraId of extraIds) {
+      const extraMeta = textureMeta.get(extraId);
+      if (extraMeta === undefined)
+        throw new Error(`rune: createTarget — extra color texture ${extraId} not found`);
+    }
     const depthFormat2 = depthTextureId !== undefined ? gl.DEPTH_COMPONENT32F : depthBits === 24 ? gl.DEPTH_COMPONENT24 : depthBits === 32 ? gl.DEPTH_COMPONENT32F : gl.DEPTH_COMPONENT16;
     const fbo = gl.createFramebuffer();
     if (fbo === null)
@@ -8766,6 +8890,10 @@ function createRealGL(gl, onViewportHeal) {
     let attachedDepthTexture = false;
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, textures.get(textureId) ?? null, 0);
+    const EXTRA_ATTACHMENTS = [gl.COLOR_ATTACHMENT1, gl.COLOR_ATTACHMENT2, gl.COLOR_ATTACHMENT3];
+    for (let e = 0;e < extraIds.length; e++) {
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, EXTRA_ATTACHMENTS[e], gl.TEXTURE_2D, textures.get(extraIds[e]) ?? null, 0);
+    }
     if (depth2) {
       if (depthTextureId !== undefined) {
         const depthTexture = textures.get(depthTextureId);
@@ -8789,17 +8917,29 @@ function createRealGL(gl, onViewportHeal) {
     let msaaFbo = null;
     let msaaColorRb = null;
     let msaaDepthRb = null;
+    const extraColorRbs = [];
     if (targetSamples > 1) {
       msaaFbo = gl.createFramebuffer();
       if (msaaFbo === null)
         throw new Error("rune: createFramebuffer returned null");
       msaaColorRb = gl.createRenderbuffer();
       if (msaaColorRb === null)
-        throw new Error("rune: createRenderbuffer returned null");
+        throw new Error("rune: createFramebuffer returned null");
       gl.bindRenderbuffer(gl.RENDERBUFFER, msaaColorRb);
-      gl.renderbufferStorageMultisample(gl.RENDERBUFFER, targetSamples, gl.RGBA8, width, height);
+      const colorInternal = formatInfo(textureMeta.get(textureId)?.format ?? "rgba8").internalFormat;
+      gl.renderbufferStorageMultisample(gl.RENDERBUFFER, targetSamples, colorInternal, width, height);
       gl.bindFramebuffer(gl.FRAMEBUFFER, msaaFbo);
       gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, msaaColorRb);
+      for (let e = 0;e < extraIds.length; e++) {
+        const extraRb = gl.createRenderbuffer();
+        if (extraRb === null)
+          throw new Error("rune: createRenderbuffer returned null");
+        const extraInternal = formatInfo(textureMeta.get(extraIds[e])?.format ?? "rgba8").internalFormat;
+        gl.bindRenderbuffer(gl.RENDERBUFFER, extraRb);
+        gl.renderbufferStorageMultisample(gl.RENDERBUFFER, targetSamples, extraInternal, width, height);
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER, EXTRA_ATTACHMENTS[e], gl.RENDERBUFFER, extraRb);
+        extraColorRbs.push(extraRb);
+      }
       if (depth2) {
         msaaDepthRb = gl.createRenderbuffer();
         if (msaaDepthRb === null)
@@ -8815,6 +8955,10 @@ function createRealGL(gl, onViewportHeal) {
           gl.deleteRenderbuffer(msaaDepthRb);
         if (msaaColorRb !== null)
           gl.deleteRenderbuffer(msaaColorRb);
+        for (const extraRb of extraColorRbs) {
+          if (extraRb !== null)
+            gl.deleteRenderbuffer(extraRb);
+        }
         gl.deleteFramebuffer(msaaFbo);
         if (depthRenderbuffer !== null)
           gl.deleteRenderbuffer(depthRenderbuffer);
@@ -8837,6 +8981,10 @@ function createRealGL(gl, onViewportHeal) {
             gl.deleteRenderbuffer(msaaDepthRb);
           if (msaaColorRb !== null)
             gl.deleteRenderbuffer(msaaColorRb);
+          for (const extraRb of extraColorRbs) {
+            if (extraRb !== null)
+              gl.deleteRenderbuffer(extraRb);
+          }
           gl.deleteFramebuffer(msaaFbo);
           if (depthRenderbuffer !== null)
             gl.deleteRenderbuffer(depthRenderbuffer);
@@ -8851,6 +8999,10 @@ function createRealGL(gl, onViewportHeal) {
         gl.deleteRenderbuffer(msaaDepthRb);
       if (msaaColorRb !== null)
         gl.deleteRenderbuffer(msaaColorRb);
+      for (const extraRb of extraColorRbs) {
+        if (extraRb !== null)
+          gl.deleteRenderbuffer(extraRb);
+      }
       if (msaaFbo !== null)
         gl.deleteFramebuffer(msaaFbo);
       if (depthRenderbuffer !== null)
@@ -8871,9 +9023,14 @@ function createRealGL(gl, onViewportHeal) {
       msaaFbo,
       msaaColorRb,
       msaaDepthRb,
-      samples: targetSamples
+      samples: targetSamples,
+      extraTextureIds: extraIds,
+      extraColorRbs
     });
     return id;
+  }
+  function supportedSampleCounts() {
+    return glSampleCountLadder(maxSamples);
   }
   function resolveMsaaTarget(target) {
     if (target.msaaFbo === null)
@@ -8882,6 +9039,14 @@ function createRealGL(gl, onViewportHeal) {
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, target.msaaFbo);
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, target.fbo);
     gl.blitFramebuffer(0, 0, target.width, target.height, 0, 0, target.width, target.height, mask, gl.NEAREST);
+    if (typeof gl.readBuffer === "function" && typeof gl.drawBuffers === "function") {
+      for (let e = 0;e < target.extraTextureIds.length; e++) {
+        gl.readBuffer(gl.COLOR_ATTACHMENT0 + e + 1);
+        gl.drawBuffers([gl.COLOR_ATTACHMENT0 + e + 1]);
+        gl.blitFramebuffer(0, 0, target.width, target.height, 0, 0, target.width, target.height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      }
+      gl.readBuffer(gl.COLOR_ATTACHMENT0);
+    }
     gl.bindFramebuffer(gl.FRAMEBUFFER, currentTarget === 0 ? null : targets.get(currentTarget)?.fbo ?? null);
   }
   function bindTarget(targetId, clear2) {
@@ -8902,6 +9067,8 @@ function createRealGL(gl, onViewportHeal) {
         canvasHeight = bufferH;
       }
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      if (typeof gl.readBuffer === "function")
+        gl.readBuffer(gl.BACK);
       gl.viewport(0, 0, canvasWidth, canvasHeight);
       return;
     }
@@ -8919,9 +9086,19 @@ function createRealGL(gl, onViewportHeal) {
         gl.bindTexture(gl.TEXTURE_2D, null);
         unitTextures.delete(unit);
       }
+      for (const extraTextureId of target.extraTextureIds) {
+        if (boundId === extraTextureId) {
+          gl.activeTexture(gl.TEXTURE0 + unit);
+          gl.bindTexture(gl.TEXTURE_2D, null);
+          unitTextures.delete(unit);
+        }
+      }
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, target.msaaFbo !== null ? target.msaaFbo : target.fbo);
     gl.viewport(0, 0, target.width, target.height);
+    if (target.extraTextureIds.length > 0 && typeof gl.drawBuffers === "function") {
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1, gl.COLOR_ATTACHMENT2, gl.COLOR_ATTACHMENT3].slice(0, 1 + target.extraTextureIds.length));
+    }
     if (clear2) {
       gl.clearColor(target.color[0], target.color[1], target.color[2], target.color[3]);
       if (target.depth) {
@@ -8952,9 +9129,34 @@ function createRealGL(gl, onViewportHeal) {
     }
     const w = target.width;
     const h = target.height;
+    const metaFormat = textureMeta.get(target.textureId)?.format ?? "rgba8";
+    const floatTarget = metaFormat === "rgba16f" || metaFormat === "rgba32f";
     if (target.msaaFbo !== null)
       resolveMsaaTarget(target);
     gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
+    if (floatTarget) {
+      const f32 = new Float32Array(w * h * 4);
+      try {
+        gl.readPixels(0, 0, w, h, gl.RGBA, gl.FLOAT, f32);
+      } finally {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, currentTarget === 0 ? null : targets.get(currentTarget)?.fbo ?? null);
+      }
+      const rowBytes2 = w * 4;
+      const out2 = new Uint8Array(rowBytes2 * h);
+      for (let y = 0;y < h; y++) {
+        const srcRow = (h - 1 - y) * w * 4;
+        const dst = y * rowBytes2;
+        for (let p = 0;p < w; p++) {
+          const s = srcRow + p * 4;
+          const d = dst + p * 4;
+          for (let c = 0;c < 4; c++) {
+            const v = f32[s + c];
+            out2[d + c] = v !== v ? 0 : Math.max(0, Math.min(255, Math.round(v * 255)));
+          }
+        }
+      }
+      return out2;
+    }
     const rowBytes = w * 4;
     const bottomUp = new Uint8Array(rowBytes * h);
     try {
@@ -9094,6 +9296,10 @@ function createRealGL(gl, onViewportHeal) {
       gl.deleteRenderbuffer(target.msaaColorRb);
     if (target.msaaDepthRb !== null)
       gl.deleteRenderbuffer(target.msaaDepthRb);
+    for (const extraRb of target.extraColorRbs) {
+      if (extraRb !== null)
+        gl.deleteRenderbuffer(extraRb);
+    }
     if (target.msaaFbo !== null)
       gl.deleteFramebuffer(target.msaaFbo);
     gl.deleteFramebuffer(target.fbo);
@@ -9383,6 +9589,7 @@ void main() {}
     ...multiDrawExt !== null ? { multiDrawArraysInstanced } : {},
     ...multiDrawElementsExtFn !== undefined ? { multiDrawElementsInstanced } : {},
     createTarget,
+    supportedSampleCounts,
     bindTarget,
     readTargetPixels,
     deleteTexture,
@@ -11375,6 +11582,21 @@ var terrainQuadtreePresets = [
 // packages/gl/src/surface.ts
 init_src();
 var FULLSCREEN_QUAD = quad();
+function surfaceFormatToGl(format) {
+  switch (format) {
+    case "rgba8unorm":
+    case "canvas":
+      return "rgba8";
+    case "rgba16float":
+      return "rgba16f";
+    case "rgba32float":
+      return "rgba32f";
+    case "r32float":
+      return "r32f";
+    default:
+      return;
+  }
+}
 var PASS_VERT_GLSL = `#version 300 es
 layout(location = 0) in vec2 position;
 layout(location = 1) in vec2 uv;
@@ -11558,11 +11780,12 @@ function withJournal(gl, journal) {
     ...gl.multiDrawElementsInstanced !== undefined ? {
       multiDrawElementsInstanced: (mode, elementBufferId, counts, instanceCounts, offsets, drawcount, twoByte) => gl.multiDrawElementsInstanced?.(mode, elementBufferId, counts, instanceCounts, offsets, drawcount, twoByte)
     } : {},
-    createTarget: (textureId, width, height, depth2, color, depthBits, depthTextureId) => {
-      const id = gl.createTarget(textureId, width, height, depth2, color, depthBits, depthTextureId);
-      journal.record({ kind: "createTarget", id, textureId, width, height, depth: depth2, color, ...depthBits !== undefined ? { depthBits } : {}, ...depthTextureId !== undefined ? { depthTextureId } : {} });
+    createTarget: (textureId, width, height, depth2, color, depthBits, depthTextureId, samples, extraColorTextureIds) => {
+      const id = gl.createTarget(textureId, width, height, depth2, color, depthBits, depthTextureId, samples, extraColorTextureIds);
+      journal.record({ kind: "createTarget", id, textureId, width, height, depth: depth2, color, ...depthBits !== undefined ? { depthBits } : {}, ...depthTextureId !== undefined ? { depthTextureId } : {}, ...extraColorTextureIds !== undefined && extraColorTextureIds.length > 0 ? { mrt: [...extraColorTextureIds] } : {} });
       return id;
     },
+    supportedSampleCounts: () => gl.supportedSampleCounts(),
     bindTarget: (targetId, clear) => gl.bindTarget(targetId, clear),
     readTargetPixels: (targetId) => gl.readTargetPixels(targetId),
     deleteTexture: (textureId) => {
@@ -11708,6 +11931,7 @@ function createResourceSessionGL(raw, journal) {
   const facade = {
     createProgram: (vertex, fragment) => raw.createProgram(vertex, fragment),
     useProgram: (programId) => raw.useProgram(programId),
+    supportedSampleCounts: () => raw.supportedSampleCounts(),
     createBuffer: (data, usage) => raw.createBuffer(data, usage),
     bindVertexBuffer: (bufferId, location, size, stride, byteOffset, divisor) => raw.bindVertexBuffer(bufferId, location, size, stride, byteOffset, divisor),
     readBuffer: (bufferId, dst) => raw.readBuffer(bufferId, dst),
@@ -12316,7 +12540,7 @@ function createWebGL2Renderer(options) {
   const session = options.resources !== undefined ? createResourceSessionGL(rawGl, options.resources) : null;
   const gl = session !== null ? session.facade : options.journal !== undefined ? withJournal(rawGl, options.journal) : rawGl;
   const arena = createUniformArena(64 * 1024);
-  const ctx = createCompileContext(arena, "codegen");
+  const ctx = createCompileContext(arena, "codegen", options.drawRing ?? 1);
   const segments = createSegmentStore(256);
   const clears = [options.clear ?? DEFAULT_CLEAR2];
   const executor = createExecutor({
@@ -12412,15 +12636,45 @@ function createWebGL2Renderer(options) {
     const height = surfaceOptions.height ?? 512;
     const depth2 = surfaceOptions.depth ?? false;
     const color = surfaceOptions.color ?? (options.clear ?? DEFAULT_CLEAR2).color;
-    const textureId = gl.createTexture(width, height);
+    const formatGl = surfaceOptions.format !== undefined ? surfaceFormatToGl(surfaceOptions.format) : "rgba8";
+    if (formatGl === undefined) {
+      throw new Error(`rune: surface — format '${surfaceOptions.format}' has no WebGL2 surface path (the supported set: rgba8unorm, rgba16float, rgba32float, r32float)`);
+    }
+    const formatName = surfaceOptions.format ?? "rgba8unorm";
+    const textureId = gl.createTexture(width, height, { format: formatGl });
+    const extraColors = surfaceOptions.colors ?? [];
+    if (extraColors.length > 3) {
+      gl.deleteTexture(textureId);
+      throw new Error(`rune: surface — ${extraColors.length} extra color attachments exceeds the 4-target MRT contract (attachment 0 + 3)`);
+    }
+    const extraTextureIds = [];
+    for (const extraFormat of extraColors) {
+      const extraGl = surfaceFormatToGl(extraFormat);
+      if (extraGl === undefined) {
+        gl.deleteTexture(textureId);
+        for (const extraTextureId of extraTextureIds)
+          gl.deleteTexture(extraTextureId);
+        throw new Error(`rune: surface — MRT format '${extraFormat}' has no WebGL2 surface path (the supported set: rgba8unorm, rgba16float, rgba32float, r32float)`);
+      }
+      extraTextureIds.push(gl.createTexture(width, height, { format: extraGl }));
+    }
     const depthTextureId = surfaceOptions.depthTexture === true && depth2 ? gl.createTexture(width, height, { format: "depth32f" }) : undefined;
-    const samples = surfaceOptions.samples !== undefined && surfaceOptions.samples > 1 ? surfaceOptions.samples : 1;
-    const targetId = gl.createTarget(textureId, width, height, depth2, color, surfaceOptions.depthBits, depthTextureId, samples);
+    const requestedSamples = surfaceOptions.samples !== undefined && surfaceOptions.samples > 1 ? surfaceOptions.samples : 1;
+    const samples = pickSampleCount(requestedSamples, gl.supportedSampleCounts());
+    const targetId = gl.createTarget(textureId, width, height, depth2, color, surfaceOptions.depthBits, depthTextureId, samples, extraTextureIds);
     let surfaceDisposed = false;
+    const textures = [
+      { textureId, width, height },
+      ...extraTextureIds.map((extraTextureId) => ({ textureId: extraTextureId, width, height }))
+    ];
+    const formats = [formatName, ...extraColors];
     const result = {
       targetId,
       texture: { textureId, width, height },
+      ...textures.length > 1 ? { textures } : {},
+      ...surfaceOptions.format !== undefined || extraColors.length > 0 ? { formats } : {},
       ...depthTextureId !== undefined ? { depthTextureId } : {},
+      ...samples !== requestedSamples || samples > 1 ? { samples } : {},
       width,
       height,
       pass: (fragment, passOptions = {}) => createPassCommand(fragment, passOptions, targetId, () => [width, height]),
@@ -12441,6 +12695,8 @@ function createWebGL2Renderer(options) {
         surfaceDisposed = true;
         gl.deleteTarget(targetId);
         gl.deleteTexture(textureId);
+        for (const extraTextureId of extraTextureIds)
+          gl.deleteTexture(extraTextureId);
         if (depthTextureId !== undefined)
           gl.deleteTexture(depthTextureId);
       }
@@ -13179,7 +13435,8 @@ function rasterKey(raster) {
 }
 // packages/webgpu/src/command.ts
 init_src();
-function createWgpuContext(arena) {
+function createWgpuContext(arena, drawRing = 1) {
+  const ring2 = Math.max(1, Math.floor(drawRing));
   let nextPipeline = 1;
   const cache = createPipelineCache();
   const shaderIds = new Map;
@@ -13189,6 +13446,7 @@ function createWgpuContext(arena) {
   return {
     arena,
     commands,
+    drawRing: ring2,
     get pendingUploads() {
       return pendingUploads;
     },
@@ -13216,6 +13474,7 @@ function createWgpuContext(arena) {
 function compileWgslSpec(spec, ctx) {
   const reflection = reflectWgsl2(spec.shader.wgsl);
   const id = ctx.commands.length;
+  let recordCursor = 0;
   const attrOrder = orderedAttributes(reflection, spec);
   const pipelineId = ctx.pipelineOf(spec.pipeline, spec.shader.wgsl, vertexLayoutKey(attrOrder));
   if (reflection.storages.length > 1) {
@@ -13234,8 +13493,12 @@ function compileWgslSpec(spec, ctx) {
     throw new Error("rune: spec.storage is set but the WGSL declares no @group(2) @binding(0) var<storage, read> — the binding would be dead");
   }
   const uniformBytes2 = Math.max(256, reflection.uniformBytes);
-  const sliceOffset = ctx.arena.alloc(uniformBytes2);
+  const sliceOffsets = [];
+  for (let i = 0;i < ctx.drawRing; i++)
+    sliceOffsets.push(ctx.arena.alloc(uniformBytes2));
+  const sliceOffset = sliceOffsets[0];
   const sliceBytes = uniformBytes2;
+  const dirtySlots = new Uint8Array(ctx.drawRing);
   const bindings = reflection.uniforms.map((field) => ({
     name: field.name,
     shape: shapeOf(field.type ?? ""),
@@ -13256,22 +13519,29 @@ function compileWgslSpec(spec, ctx) {
     slice: { base: sliceOffset, size: sliceBytes },
     sliceOffset,
     sliceBytes,
+    sliceOffsets,
     uniformBytes: usedBytes,
+    dirtySlots,
+    uploadQueued: false,
     needsUpload: true,
     pipelineReady: false,
     lastProps: undefined,
     record(props, frameCtx, writer) {
       command.lastProps = props;
-      writeUniforms(command, ctx.arena, spec, props, frameCtx, ctx.pendingUploads);
+      const ringIndex = recordCursor % ctx.drawRing;
+      recordCursor = recordCursor + 1;
+      writeUniforms(command, ctx.arena, spec, props, frameCtx, ctx.pendingUploads, ringIndex);
       const count = resolveNumber2(spec.count, props, frameCtx);
       const instances = spec.instances === undefined ? 1 : resolveNumber2(spec.instances, props, frameCtx);
-      writer.emit(OpCode.Draw, id, 0, count, instances);
+      writer.emit(OpCode.Draw, id, ringIndex, count, instances);
     }
   };
   ctx.commands.push(command);
   const queue = ctx.pendingUploads;
-  if (queue !== null)
+  if (queue !== null) {
+    command.uploadQueued = true;
     queue.push(command);
+  }
   return command;
 }
 function shapeOf(type) {
@@ -13327,13 +13597,13 @@ function boundTextures(reflection, spec) {
   }
   return ids;
 }
-function writeUniforms(command, arena, spec, props, frameCtx, queue) {
+function writeUniforms(command, arena, spec, props, frameCtx, queue, ringIndex = 0) {
   const fields = command.fields;
   const uniforms = spec.uniforms;
   if (uniforms === undefined)
     return;
   const floats = arena.floats;
-  const sliceOffset = command.sliceOffset;
+  const sliceOffset = command.sliceOffsets[ringIndex] ?? command.sliceOffset;
   const fieldCount = fields.length;
   for (let f = 0;f < fieldCount; f++) {
     const field = fields[f];
@@ -13388,11 +13658,8 @@ function writeUniforms(command, arena, spec, props, frameCtx, queue) {
           changed = true;
         }
       }
-      if (changed && queue !== null && !command.needsUpload) {
-        command.needsUpload = true;
-        queue.push(command);
-      } else if (changed)
-        command.needsUpload = true;
+      if (changed)
+        markSlotDirty(command, ringIndex, queue);
       continue;
     }
     for (let at = 0;at < lanes; at++) {
@@ -13405,11 +13672,16 @@ function writeUniforms(command, arena, spec, props, frameCtx, queue) {
         changed = true;
       }
     }
-    if (changed && queue !== null && !command.needsUpload) {
-      command.needsUpload = true;
-      queue.push(command);
-    } else if (changed)
-      command.needsUpload = true;
+    if (changed)
+      markSlotDirty(command, ringIndex, queue);
+  }
+}
+function markSlotDirty(command, ringIndex, queue) {
+  command.dirtySlots[ringIndex] = 1;
+  command.needsUpload = true;
+  if (queue !== null && !command.uploadQueued) {
+    command.uploadQueued = true;
+    queue.push(command);
   }
 }
 var EMPTY = [0];
@@ -13426,9 +13698,11 @@ function createGpuExecutor(options) {
   const runArgs = new Uint32Array(MAX_BATCH * 4);
   let runCommand;
   let runLen = 0;
+  let runRing = 0;
   const runIndexedArgs = new Uint32Array(MAX_BATCH * 5);
   let runIndexedCommand;
   let runIndexedLen = 0;
+  let runIndexedRing = 0;
   function flushRun() {
     if (runLen === 0) {
       runCommand = undefined;
@@ -13476,7 +13750,7 @@ function createGpuExecutor(options) {
         flushRun();
         beginPass();
       } else if (op === 2)
-        drawCommand(commands[view.a[at]], view.c[at], view.d[at]);
+        drawCommand(commands[view.a[at]], view.b[at], view.c[at], view.d[at]);
       else if (op === 3) {
         flushRunIndexed();
         flushRun();
@@ -13528,11 +13802,49 @@ function createGpuExecutor(options) {
       loneView = undefined;
     };
     for (const command of dirty) {
+      const slots = command.dirtySlots;
+      const offsets = command.sliceOffsets;
+      const ringCount = offsets.length;
+      const actualBytes = Math.min(command.uniformBytes ?? command.sliceBytes, command.sliceBytes);
+      if (slots !== undefined && ringCount > 1) {
+        for (let idx = 0;idx < ringCount; idx++) {
+          if (slots[idx] !== 1)
+            continue;
+          const offset2 = offsets[idx];
+          if (command.sliceViews === undefined)
+            command.sliceViews = new Array(ringCount);
+          if (command.sliceViews[idx] === undefined) {
+            command.sliceViews[idx] = arena.bytes.subarray(offset2, offset2 + actualBytes);
+          }
+          const view2 = command.sliceViews[idx];
+          slots[idx] = 0;
+          const w2 = Math.ceil(view2.length / 256) * 256;
+          if (members > 0 && offset2 - to < 256) {
+            if (w2 > window2)
+              window2 = w2;
+            if (offset2 + view2.length > to)
+              to = offset2 + view2.length;
+            members++;
+          } else {
+            flushRun2();
+            from = offset2;
+            to = offset2 + view2.length;
+            window2 = w2;
+            members = 1;
+            loneView = view2;
+          }
+        }
+        command.uploadQueued = false;
+        command.needsUpload = false;
+        continue;
+      }
       if (command.sliceView === undefined) {
-        const bytes2 = Math.min(command.uniformBytes ?? command.sliceBytes, command.sliceBytes);
-        command.sliceView = arena.bytes.subarray(command.sliceOffset, command.sliceOffset + bytes2);
+        command.sliceView = arena.bytes.subarray(command.sliceOffset, command.sliceOffset + actualBytes);
       }
       command.needsUpload = false;
+      command.uploadQueued = false;
+      if (slots !== undefined)
+        slots.fill(0);
       const offset = command.sliceOffset;
       const bytes = command.sliceView.length;
       const w = Math.ceil(bytes / 256) * 256;
@@ -13556,7 +13868,7 @@ function createGpuExecutor(options) {
   function beginPass() {
     gpu.beginPass(0);
   }
-  function drawCommand(command, count, instances) {
+  function drawCommand(command, ringIndex, count, instances) {
     if (command === undefined)
       return;
     const indexed = command.indices !== undefined;
@@ -13564,7 +13876,7 @@ function createGpuExecutor(options) {
     let member0IndexedPending = false;
     if (tierOn && count > 0 && instances > 0) {
       if (!indexed) {
-        if (command === runCommand && runLen < MAX_BATCH) {
+        if (command === runCommand && ringIndex === runRing && runLen < MAX_BATCH) {
           if (multiFn !== undefined) {
             const b = runLen * 4;
             runArgs[b] = count;
@@ -13578,6 +13890,7 @@ function createGpuExecutor(options) {
         flushRunIndexed();
         flushRun();
         runCommand = command;
+        runRing = ringIndex;
         runArgs[0] = count;
         runArgs[1] = instances;
         if (multiFn !== undefined) {
@@ -13587,7 +13900,7 @@ function createGpuExecutor(options) {
           runLen = 0;
         }
       } else {
-        if (command === runIndexedCommand && runIndexedLen < MAX_BATCH) {
+        if (command === runIndexedCommand && ringIndex === runIndexedRing && runIndexedLen < MAX_BATCH) {
           if (multiIndexedFn !== undefined) {
             const b = runIndexedLen * 5;
             runIndexedArgs[b] = count;
@@ -13601,6 +13914,7 @@ function createGpuExecutor(options) {
         flushRun();
         flushRunIndexed();
         runIndexedCommand = command;
+        runIndexedRing = ringIndex;
         runIndexedArgs[0] = count;
         runIndexedArgs[1] = instances;
         if (multiIndexedFn !== undefined) {
@@ -13619,7 +13933,7 @@ function createGpuExecutor(options) {
       command.pipelineReady = true;
     }
     gpu.usePipeline(command.pipelineId);
-    gpu.bindUniforms(command.sliceOffset);
+    gpu.bindUniforms(command.sliceOffsets[ringIndex] ?? command.sliceOffset);
     const storageId = command.storageId;
     if (storageId !== undefined)
       gpu.bindStorageBuffer(storageId);
@@ -13869,6 +14183,7 @@ function astcEntries() {
 }
 
 // packages/webgpu/src/realGPU.ts
+init_src();
 async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
   const adapter = await navigator.gpu.requestAdapter();
   if (adapter === null)
@@ -13912,6 +14227,7 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
   const vertexBuffers = new Map;
   const textureBindGroups = new Map;
   const targets = new Map;
+  const targetExtraTextureIds = new Map;
   let nextTextureId = 1;
   let nextTargetId = 1;
   let nextTextureViewId = 1e6;
@@ -13944,6 +14260,7 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
   let passHasDepth = true;
   let passSamples = 1;
   let currentTargetFormat = null;
+  let currentTargetExtraFormats = [];
   let currentDepthFormat = null;
   let computePass = null;
   let computeGroup = null;
@@ -14162,9 +14479,9 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
       variants: new Map
     };
     pipelineRecords[pipelineId] = record;
-    record.variants.set(`float|1|${format}|1|depth24plus`, buildPipeline(record, "float", true, format, 1, "depth24plus"));
+    record.variants.set(`float|1|${format}|1|depth24plus`, buildPipeline(record, "float", true, [format], 1, "depth24plus"));
   }
-  function buildPipeline(record, variant, withDepth, targetFormat, samples = 1, depthFormat2 = "depth24plus") {
+  function buildPipeline(record, variant, withDepth, targetFormats, samples = 1, depthFormat2 = "depth24plus") {
     const wgsl = record.wgsl;
     const attrs = record.attrs;
     const desc = record.desc;
@@ -14228,13 +14545,13 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
       fragment: {
         module,
         entryPoint: "fsMain",
-        targets: [{
+        targets: targetFormats.map((targetFormat) => ({
           format: targetFormat,
           blend: desc.blend === undefined || desc.blend === false ? undefined : {
             color: { srcFactor: desc.blend.src, dstFactor: desc.blend.dst, operation: desc.blend.equation ?? "add" },
             alpha: { srcFactor: desc.blend.src, dstFactor: desc.blend.dst, operation: desc.blend.equation ?? "add" }
           }
-        }]
+        }))
       },
       primitive: {
         topology: desc.primitive === "triangle-strip" ? "triangle-strip" : desc.primitive === "lines" ? "line-list" : desc.primitive === "points" ? "point-list" : "triangle-list",
@@ -14297,11 +14614,12 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
   }
   function setPipelineVariant(record, variant) {
     const targetFormat = currentTargetFormat ?? format;
+    const targetFormats = [targetFormat, ...currentTargetExtraFormats];
     const depthFormat2 = currentDepthFormat ?? "depth24plus";
-    const key = `${variant}|${passHasDepth ? 1 : 0}|${targetFormat}|${passSamples}|${depthFormat2}`;
+    const key = `${variant}|${passHasDepth ? 1 : 0}|${targetFormats.join(",")}|${passSamples}|${depthFormat2}`;
     let pipeline = record.variants.get(key);
     if (pipeline === undefined) {
-      pipeline = buildPipeline(record, variant, passHasDepth, targetFormat, passSamples, depthFormat2);
+      pipeline = buildPipeline(record, variant, passHasDepth, targetFormats, passSamples, depthFormat2);
       record.variants.set(key, pipeline);
     }
     if (pipeline === currentPipeline)
@@ -14501,10 +14819,24 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
     canvasClearA = a;
     canvasDepthClear = depth2 ?? 1;
   }
-  function createTarget(textureId, targetWidth, targetHeight, depth2, color, depthTextureId, samples) {
+  function createTarget(textureId, targetWidth, targetHeight, depth2, color, depthTextureId, samples, extraColorTextureIds) {
     const record = textureRecords[textureId];
     if (record === undefined)
       throw new Error(`rune: createTarget — texture ${textureId} not found`);
+    const extraIds = extraColorTextureIds ?? [];
+    if (extraIds.length > 3) {
+      throw new Error(`rune: createTarget — ${extraIds.length} extra color attachments exceeds the 4-target MRT contract (attachment 0 + 3)`);
+    }
+    const extraViews = [];
+    for (const extraId of extraIds) {
+      const extra = textureRecords[extraId];
+      if (extra === undefined)
+        throw new Error(`rune: createTarget — extra color texture ${extraId} not found`);
+      if (extra.width !== record.width || extra.height !== record.height) {
+        throw new Error(`rune: createTarget — extra color texture ${extraId} (${extra.width}x${extra.height}) does not match attachment 0 (${record.width}x${record.height})`);
+      }
+      extraViews.push(extra.view);
+    }
     const targetSamples = samples !== undefined && samples > 1 ? samples : 1;
     if (targetSamples > 1 && depthTextureId !== undefined) {
       throw new Error("rune: createTarget — samples > 1 cannot carry a depthTextureId: the WebGPU spec has no depth resolve " + "(depth24plus is not a valid resolveTarget). Boot the surface with samples: 1 when the A6 depth harvest is required, " + "or drop depthTexture on the multisampled leg (the still-camera reuse declines honestly to the feedback fill).");
@@ -14513,6 +14845,8 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
     let msaaColorView2 = null;
     let msaaDepthTexture2 = null;
     let msaaDepthView2 = null;
+    const extraMsaaViews = [];
+    const extraMsaaTextures = [];
     if (targetSamples > 1) {
       msaaColorTexture2 = device.createTexture({
         size: [targetWidth, targetHeight],
@@ -14521,6 +14855,17 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
         usage: GPUTextureUsage.RENDER_ATTACHMENT
       });
       msaaColorView2 = msaaColorTexture2.createView();
+      for (const extraId of extraIds) {
+        const extra = textureRecords[extraId];
+        const twin = device.createTexture({
+          size: [targetWidth, targetHeight],
+          format: extra.format,
+          sampleCount: targetSamples,
+          usage: GPUTextureUsage.RENDER_ATTACHMENT
+        });
+        extraMsaaTextures.push(twin);
+        extraMsaaViews.push(twin.createView());
+      }
       if (depth2) {
         msaaDepthTexture2 = device.createTexture({
           size: [targetWidth, targetHeight],
@@ -14571,9 +14916,16 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
       msaaColorTexture: msaaColorTexture2,
       msaaDepthView: msaaDepthView2,
       msaaDepthTexture: msaaDepthTexture2,
-      samples: targetSamples
+      samples: targetSamples,
+      extraViews,
+      extraMsaaViews,
+      extraMsaaTextures
     });
+    targetExtraTextureIds.set(id, extraIds);
     return id;
+  }
+  function supportedSampleCounts() {
+    return WEBGPU_SAMPLE_COUNTS;
   }
   function bindTarget(targetId, clear) {
     if (targetId === currentTarget && pass !== null && !clear)
@@ -14592,6 +14944,12 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
     }
     currentTarget = targetId;
     currentTargetFormat = targetId === 0 ? format : textureRecords[targets.get(targetId)?.textureId ?? -1]?.format ?? format;
+    const extraIdsNow = targetId === 0 ? [] : targetExtraTextureIds.get(targetId) ?? [];
+    const extraFormats = [];
+    for (const extraId of extraIdsNow) {
+      extraFormats.push(textureRecords[extraId]?.format ?? format);
+    }
+    currentTargetExtraFormats = extraFormats;
     currentDepthFormat = targetId === 0 ? "depth24plus" : targets.get(targetId)?.depthFormat ?? "depth24plus";
     encoder ??= device.createCommandEncoder();
     const loadOp = clear ? "clear" : "load";
@@ -14600,6 +14958,7 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
     let storeOp = "store";
     let depthAttachment;
     let clearValue;
+    let targetExtraColorViews = [];
     if (targetId === 0) {
       if (canvasAntialias && canvasPassesThisSubmit >= 1) {
         throw new Error("rune: the canvas-pass law — a SECOND render pass on the canvas in one submit under antialias. " + "The MSAA path discards the 4x texture at every pass end (the resolve already carried the pixels); " + "a following loadOp:load reads UNDEFINED contents and the second resolve overwrites the first pass — " + "black screens on mobile tilers, garbage on desktops. Render your layers into an offscreen surface " + "and present with ONE blit pass (device.blitToCanvas), or boot the renderer with antialias: false.");
@@ -14654,6 +15013,13 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
           depthStoreOp: "store"
         } : undefined;
       }
+      const extraColorViews = [];
+      for (let e = 0;e < target.extraViews.length; e++) {
+        const extraView = target.extraViews[e];
+        const extraMsaaView = target.extraMsaaViews[e] ?? null;
+        extraColorViews.push(extraMsaaView !== null ? { view: extraMsaaView, resolveTarget: extraView, clearValue, loadOp, storeOp } : { view: extraView, clearValue, loadOp, storeOp });
+      }
+      targetExtraColorViews = extraColorViews;
     }
     pass = encoder.beginRenderPass({
       colorAttachments: [{
@@ -14662,7 +15028,7 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
         clearValue,
         loadOp,
         storeOp
-      }],
+      }, ...targetExtraColorViews],
       depthStencilAttachment: depthAttachment
     });
     passHasDepth = depthAttachment !== undefined;
@@ -14796,6 +15162,20 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
     canvasPassesThisSubmit = 0;
     indirectRingSlot = 0;
   }
+  function readbackBytesPerPixel(format2) {
+    if (format2 === "rgba16float")
+      return 8;
+    if (format2 === "rgba32float")
+      return 16;
+    if (format2 === "rgba8unorm" || format2 === "rgba8unorm-srgb" || format2 === "bgra8unorm" || format2 === "bgra8unorm-srgb")
+      return 4;
+    return null;
+  }
+  function clampByte(v) {
+    if (v !== v)
+      return 0;
+    return Math.max(0, Math.min(255, Math.round(v * 255)));
+  }
   function readTargetPixels(targetId) {
     return new Promise((resolve3, reject) => {
       if (targetId === 0) {
@@ -14827,7 +15207,12 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
         }
         closeComputePass();
         encoder ??= device.createCommandEncoder();
-        const rowBytes = w * 4;
+        const readbackBpp = readbackBytesPerPixel(record.format);
+        if (readbackBpp === null) {
+          reject(new Error(`rune: readTargetPixels — format '${record.format}' has no readback contract (the SurfaceRead shape covers 8-bit RGBA/BGRA and float RGBA targets)`));
+          return;
+        }
+        const rowBytes = w * readbackBpp;
         const bytesPerRow = Math.ceil(rowBytes / 256) * 256;
         const buffer = device.createBuffer({
           size: bytesPerRow * h,
@@ -14835,15 +15220,44 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
         });
         encoder.copyTextureToBuffer({ texture: record.texture }, { buffer, bytesPerRow, rowsPerImage: h }, [w, h, 1]);
         const swizzle = record.format === "bgra8unorm" || record.format === "bgra8unorm-srgb";
+        const halfRow = readbackBpp === 8;
+        const floatRow = readbackBpp === 8 || readbackBpp === 16;
+        const srcRowWords = rowBytes >> 2;
         submit();
         buffer.mapAsync(GPUMapMode.READ).then(() => {
           try {
             const mapped = new Uint8Array(buffer.getMappedRange());
-            const out = new Uint8Array(rowBytes * h);
+            const out = new Uint8Array(w * 4 * h);
+            const mappedWords = new Uint32Array(mapped.buffer, mapped.byteOffset, bytesPerRow * h >> 2);
+            const srcWords = new Float32Array(mapped.buffer, mapped.byteOffset, mappedWords.length);
             for (let y = 0;y < h; y++) {
               const src = y * bytesPerRow;
-              const dst = y * rowBytes;
-              if (swizzle) {
+              const srcW = y * srcRowWords;
+              const dst = y * w * 4;
+              if (floatRow) {
+                for (let x = 0;x < w; x++) {
+                  const dst4 = x * 4;
+                  let r, g, bl, a;
+                  if (halfRow) {
+                    const packed0 = mappedWords[srcW + x * 2];
+                    const packed1 = mappedWords[srcW + x * 2 + 1];
+                    r = halfBitsToFloat(packed0 & 65535);
+                    g = halfBitsToFloat(packed0 >>> 16);
+                    bl = halfBitsToFloat(packed1 & 65535);
+                    a = halfBitsToFloat(packed1 >>> 16);
+                  } else {
+                    const w4 = x * 4;
+                    r = srcWords[srcW + w4];
+                    g = srcWords[srcW + w4 + 1];
+                    bl = srcWords[srcW + w4 + 2];
+                    a = srcWords[srcW + w4 + 3];
+                  }
+                  out[dst + dst4] = clampByte(r);
+                  out[dst + dst4 + 1] = clampByte(g);
+                  out[dst + dst4 + 2] = clampByte(bl);
+                  out[dst + dst4 + 3] = clampByte(a);
+                }
+              } else if (swizzle) {
                 for (let x = 0;x < rowBytes; x += 4) {
                   out[dst + x] = mapped[src + x + 2];
                   out[dst + x + 1] = mapped[src + x + 1];
@@ -14936,7 +15350,10 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
     target.depthTexture?.destroy();
     target.msaaColorTexture?.destroy();
     target.msaaDepthTexture?.destroy();
+    for (const twin of target.extraMsaaTextures)
+      twin.destroy();
     targets.delete(targetId);
+    targetExtraTextureIds.delete(targetId);
   }
   let facadeDisposed = false;
   function installTimer(handle) {
@@ -15283,6 +15700,7 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
     configure,
     resize,
     setCanvasClearColor,
+    supportedSampleCounts,
     createTexture,
     texSubImage2D,
     copyExternalImageToTexture,
@@ -15581,6 +15999,7 @@ function withJournalGpu(gpu, journal) {
     configure: (w, h) => gpu.configure(w, h),
     resize: (w, h) => gpu.resize(w, h),
     setCanvasClearColor: (color, depth2) => gpu.setCanvasClearColor(color, depth2),
+    supportedSampleCounts: () => gpu.supportedSampleCounts(),
     createTexture: (width, height, format, options) => {
       const id = gpu.createTexture(width, height, format, options);
       texSizes.set(id, { w: width, h: height });
@@ -15782,6 +16201,7 @@ function createResourceSessionGPU(raw, journal) {
     configure: (w, h) => raw.configure(w, h),
     resize: (w, h) => raw.resize(w, h),
     setCanvasClearColor: (color, depth2) => raw.setCanvasClearColor(color, depth2),
+    supportedSampleCounts: () => raw.supportedSampleCounts(),
     createTexture: (width, height, format, options) => {
       const rawId = raw.createTexture(width, height, format, options);
       const id = nextTex++;
@@ -16176,7 +16596,7 @@ async function createWebGpuRenderer(options) {
   const builtinValues = createPassBuiltins();
   const writer = createTapeWriter(64);
   const arena = createSliceArena(1 << 16);
-  const wgslCtx = createWgpuContext(arena);
+  const wgslCtx = createWgpuContext(arena, options.drawRing ?? 1);
   const executor = createGpuExecutor({ gpu, arena, commands: wgslCtx.commands, clears: [], context: wgslCtx, multiDraw: options.multiDraw });
   const [initW, initH] = getCanvasCssSize(canvas);
   const size = signal([initW, initH]);
@@ -16220,19 +16640,37 @@ async function createWebGpuRenderer(options) {
     const height = surfaceOptions.height ?? 512;
     const depth2 = surfaceOptions.depth ?? false;
     const color = surfaceOptions.color ?? DEFAULT_SURFACE_COLOR;
-    const textureId = gpu.createTexture(width, height, "canvas");
-    const samples = surfaceOptions.samples !== undefined && surfaceOptions.samples > 1 ? surfaceOptions.samples : 1;
+    const format = surfaceOptions.format ?? "canvas";
+    const textureId = gpu.createTexture(width, height, format);
+    const extraColors = surfaceOptions.colors ?? [];
+    if (extraColors.length > 3) {
+      gpu.deleteTexture(textureId);
+      throw new Error(`rune: surface — ${extraColors.length} extra color attachments exceeds the 4-target MRT contract (attachment 0 + 3)`);
+    }
+    const extraTextureIds = extraColors.map((extraFormat) => gpu.createTexture(width, height, extraFormat));
+    const requestedSamples = surfaceOptions.samples !== undefined && surfaceOptions.samples > 1 ? surfaceOptions.samples : 1;
+    const samples = pickSampleCount(requestedSamples, gpu.supportedSampleCounts());
     if (samples > 1 && surfaceOptions.depthTexture === true) {
       gpu.deleteTexture(textureId);
+      for (const extraTextureId of extraTextureIds)
+        gpu.deleteTexture(extraTextureId);
       throw new Error("rune: surface — samples > 1 cannot carry depthTexture on WebGPU (the spec has no depth resolve; " + "depth24plus is not a valid resolveTarget). The still-camera A6 harvest needs samples: 1 — " + "or drop depthTexture and let the reuse decline to the feedback fill.");
     }
     const depthTextureId = surfaceOptions.depthTexture === true && depth2 ? gpu.createTexture(width, height, "depth32float") : undefined;
-    const targetId = gpu.createTarget(textureId, width, height, depth2, color, depthTextureId, samples);
+    const targetId = gpu.createTarget(textureId, width, height, depth2, color, depthTextureId, samples, extraTextureIds);
     let surfaceDisposed = false;
+    const textures = [
+      { textureId, width, height },
+      ...extraTextureIds.map((extraTextureId) => ({ textureId: extraTextureId, width, height }))
+    ];
+    const formats = [format === "canvas" ? "canvas" : format, ...extraColors];
     return {
       targetId,
       texture: { textureId, width, height },
+      ...textures.length > 1 ? { textures } : {},
+      ...surfaceOptions.format !== undefined || extraColors.length > 0 ? { formats } : {},
       ...depthTextureId !== undefined ? { depthTextureId } : {},
+      ...samples !== requestedSamples || samples > 1 ? { samples } : {},
       width,
       height,
       pass: (fragment, passOptions = {}) => createPassCommand(fragment, passOptions, targetId, () => [width, height]),
@@ -16249,6 +16687,8 @@ async function createWebGpuRenderer(options) {
         surfaceDisposed = true;
         gpu.deleteTarget(targetId);
         gpu.deleteTexture(textureId);
+        for (const extraTextureId of extraTextureIds)
+          gpu.deleteTexture(extraTextureId);
         if (depthTextureId !== undefined)
           gpu.deleteTexture(depthTextureId);
       }
@@ -16263,8 +16703,17 @@ async function createWebGpuRenderer(options) {
   }
   function createPassCommand(fragment, passOptions, targetId, resolutionSource) {
     const inputs = Object.entries(passOptions.inputs ?? {});
-    if (inputs.length > 1) {
-      throw new Error("rune: v1 WebGPU pass — a single texture input (bind group group 1); use sequential passes for chains");
+    const declaredNames = new Set;
+    for (const m of fragment.matchAll(/var\s+(\w+)\s*:\s*texture_2d<f32>/g))
+      declaredNames.add(m[1]);
+    const fedNames = new Set(inputs.map(([name]) => name));
+    const missing = [];
+    for (const name of declaredNames) {
+      if (!fedNames.has(name))
+        missing.push(name);
+    }
+    if (missing.length > 0) {
+      throw new Error(`rune: pass — the WGSL declares texture inputs (${[...declaredNames].join(", ")}) but these were not fed: ${missing.join(", ")}; the bind group's id→binding alignment would silently shift`);
     }
     const builtins = scanBuiltins(fragment);
     const uniforms = { ...passOptions.uniforms };
@@ -17307,6 +17756,7 @@ async function createDevice(options) {
   const liveDpr = typeof window !== "undefined" ? window.devicePixelRatio ?? 1 : 1;
   const dprOverride = options.dprCap !== undefined && liveDpr > options.dprCap ? options.dprCap : undefined;
   const observeResize = options.observeResize !== false;
+  const drawRing = options.drawRing ?? 4;
   if (options.backend === "webgpu") {
     const createWg = options.createWgRenderer ?? createWebGpuRenderer;
     let renderer2 = null;
@@ -17320,7 +17770,8 @@ async function createDevice(options) {
           onGpuError: onError,
           antialias: options.antialias === true,
           observeResize,
-          multiDraw: false
+          multiDraw: false,
+          drawRing
         });
       } catch (error) {
         lastError = error;
@@ -17338,7 +17789,8 @@ async function createDevice(options) {
     clear: { color: clear.color, depth: clear.depth },
     onGlError: onError,
     observeResize,
-    multiDraw: false
+    multiDraw: false,
+    drawRing
   });
   return createGlDevice(renderer, options, clear);
 }
@@ -21760,6 +22212,7 @@ export {
   torus,
   terrainGrid,
   terrain,
+  surfaceFormatToGl,
   sphere,
   softwareOccluder,
   showOnWebGpu,

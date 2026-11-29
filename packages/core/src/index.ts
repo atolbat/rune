@@ -146,6 +146,17 @@ export type {
 } from './formats.ts'
 export { TEXTURE_FORMATS, textureFormatInfo, normalizeTextureFormat } from './formats.ts'
 
+// Task 227 — the sample-count honesty: the backend MSAA ladders + the one
+// clamp rule (the largest supported count ≤ the request; the forest demo's
+// phone log — "The sample count (2) of the texture is not supported" —
+// is the module's own origin story).
+export { WEBGPU_SAMPLE_COUNTS, glSampleCountLadder, pickSampleCount } from './samples.ts'
+
+// Task 227 — the half-float bit codec goes public (the float-target readback
+// converts fp16 texels into the RGBA8 SurfaceRead shape; the FFT-ocean's
+// private copy became core's utility in Task 112 — now it has its export).
+export { floatToHalfBits, halfBitsToFloat, float32ToHalf16, half16ToFloat32 } from './halfFloat.ts'
+
 // ─── Task 133: the foundation primitives moved out of @rune/particles ──────
 // The dual-backend GPGPU tier controller (the SSBO↔transform-feedback
 // common point: the dispatch, the tracked-resource lifecycle, the uniform

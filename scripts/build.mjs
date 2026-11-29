@@ -38,6 +38,10 @@ const targets = [
   // worker-driven scene graph + the Task-214 store mirror) with @rune/core
   // inlined — the demo's worker imports it as a module
   { entrypoint: 'packages/scene/src/index.ts', outfile: 'rune-scene.esm.js' },
+  // Task 227 — the kit's own bundle: the LightFrame ABI + the PCF shadow
+  // vocabulary (demo/shadows imports it next to the core bundle; kit is
+  // gl-free at runtime except a type-only import, so the bundle is small)
+  { entrypoint: 'packages/kit/src/index.ts', outfile: 'rune-kit.esm.js' },
 ]
 
 let failed = false

@@ -103,16 +103,30 @@ export interface GLCompileContext {
   readonly mode: 'interpret' | 'codegen'
   /** Reflection cache keyed by source (theory F: hundreds of commands sharing a shader — one parse). */
   readonly programs: Map<string, GlslReflection>
+  /** Task 227 — THE ROLLING CURSOR (per-draw uniform slots): how many
+   *  arena slots every uniform field rotates across. 1 = the legacy fixed
+   *  slot (byte-identical frames). ≥ 2: a command recorded MORE THAN ONCE
+   *  per frame (the shadow pass + the main pass, two captures) writes each
+   *  record into its OWN slot — the second record no longer overwrites the
+   *  first before the executor consumed it. The Draw op's spare payload
+   *  word carries the ring index; the executor uploads/binds the slot it
+   *  names. Ring depth must cover the maximum number of records of ONE
+   *  command inside a frame (the device tier sizes it: desktop 8, mobile
+   *  4 — the shadow pass + the main pass + the present compose need ≥ 3). */
+  readonly drawRing: number
 }
 
-export function createCompileContext(arena: UniformArena, mode: 'interpret' | 'codegen' = 'codegen'): GLCompileContext {
-  return { arena, commands: [], mode, programs: new Map() }
+export function createCompileContext(arena: UniformArena, mode: 'interpret' | 'codegen' = 'codegen', drawRing = 1): GLCompileContext {
+  return { arena, commands: [], mode, programs: new Map(), drawRing: Math.max(1, Math.floor(drawRing)) }
 }
 
 interface UniformField {
   readonly name: string
   readonly type: UniformInfo['type']
-  readonly slot: UniformSlot
+  /** Task 227 — the ROLLING CURSOR: one slot per ring position (length =
+   *  ctx.drawRing; position 0 is the legacy slot — a drawRing of 1 keeps
+   *  every shape byte-identical to the pre-227 frames). */
+  readonly slots: UniformSlot[]
 }
 
 interface SamplerField {
@@ -162,22 +176,40 @@ export function compileDrawSpec(spec: DrawSpec, ctx: GLCompileContext): Compiled
   const bindings = fields.map(field => ({
     name: field.name,
     type: field.type,
-    slot: { offset: field.slot.base * 4, size: field.slot.size * 4 },
+    // diagnostics expose ring position 0 (the legacy slot)
+    slot: { offset: field.slots[0]!.base * 4, size: field.slots[0]!.size * 4 },
   }))
 
   function toField(info: UniformInfo): UniformField {
-    return { name: info.name, type: info.type, slot: ctx.arena.alloc(info.size) }
+    // Task 227 — the ring: drawRing slots per field (1 = the legacy shape)
+    const slots: UniformSlot[] = []
+    for (let i = 0; i < ctx.drawRing; i++) slots.push(ctx.arena.alloc(info.size))
+    return { name: info.name, type: info.type, slots }
   }
+
+  // Task 227 — the command's own cursor: a monotonic count mod the ring
+  // depth. Consecutive records rotate through the slots; the executor
+  // reads the index back from the Draw op (the tape's spare payload word),
+  // so every in-flight draw consumes the slot ITS record wrote. The last
+  // drawRing records are simultaneously live — a frame that records a
+  // command more often than the ring depth wraps onto its own values
+  // (size the ring to the frame's worst case; the device tier default
+  // covers the shadow+main+compose shape).
+  let recordCursor = 0
 
   function record(props: unknown, frameCtx: { time: number; dt: number; aspect: number }, writer: TapeWriter): void {
     command.lastProps = props
+    const ringIndex = recordCursor % ctx.drawRing
+    recordCursor = recordCursor + 1 // a plain double — % stays exact past 2^31, no wrap hazards on the ring
     for (const field of fields) {
       const value = resolve(spec.uniforms?.[field.name], props, frameCtx)
-      if (value !== undefined) ctx.arena.write(field.slot, value as ArrayLike<number>)
+      if (value !== undefined) ctx.arena.write(field.slots[ringIndex]!, value as ArrayLike<number>)
     }
     const count = resolveNumber(spec.count, props, frameCtx)
     const instances = spec.instances === undefined ? 1 : resolveNumber(spec.instances, props, frameCtx)
-    writer.emit(OpCode.Draw, id, 0, count, instances)
+    // the ring index rides the Draw op's spare payload word (b) — the
+    // executor uploads and binds the slot the record wrote
+    writer.emit(OpCode.Draw, id, ringIndex, count, instances)
   }
 
   const command: CompiledCommand = {

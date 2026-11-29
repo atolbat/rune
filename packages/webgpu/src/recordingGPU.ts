@@ -126,16 +126,18 @@ export function createRecordingGPU(): RecordingGPU {
       calls.push(`readTargetPixels(${targetId})`)
       return Promise.resolve(new Uint8Array(0))
     },
-    createTarget: (textureId, width, height, depth, color, depthTextureId, samples) => {
+    createTarget: (textureId, width, height, depth, color, depthTextureId, samples, extraColorTextureIds) => {
       // Task 220 — the MSAA combo law mirrors realGPU's door: the recorder
       // has no GPU, but the REFUSAL is part of the facade's contract (a
       // journaled boot must fail the same way a real one would).
       if (samples !== undefined && samples > 1 && depthTextureId !== undefined) {
         throw new Error('rune: createTarget — samples > 1 cannot carry a depthTextureId: the WebGPU spec has no depth resolve (depth24plus is not a valid resolveTarget).')
       }
-      calls.push(`createTarget(${textureId},${width},${height}${depth ? ',depth' : ''}${depthTextureId !== undefined ? `,depthTex=${depthTextureId}` : ''}${samples !== undefined && samples > 1 ? `,samples=${samples}` : ''})`)
+      const extras = extraColorTextureIds !== undefined && extraColorTextureIds.length > 0 ? `,mrt=${extraColorTextureIds.join('+')}` : ''
+      calls.push(`createTarget(${textureId},${width},${height}${depth ? ',depth' : ''}${depthTextureId !== undefined ? `,depthTex=${depthTextureId}` : ''}${samples !== undefined && samples > 1 ? `,samples=${samples}` : ''}${extras})`)
       return nextTargetId++
     },
+    supportedSampleCounts: () => [1, 4],
     bindTarget: (targetId, clear) => {
       // The same skip contract as realGPU: same target, pass open, no clear
       if (targetId === currentTarget && passOpen && !clear) return

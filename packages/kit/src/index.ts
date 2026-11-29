@@ -72,3 +72,27 @@ export type {
   BatchSpec,
   InstanceAttribute,
 } from './batchCommand.ts'
+
+// Task 227 — THE SHADOWS: the LightFrame ABI (the frame-zone light slots
+// + the writers over the shared FrequencyArena), the directional light's
+// stable-basis ortho camera, and the 3×3 PCF sampling vocabulary (GLSL +
+// WGSL) over the depth32float harvest texture. The recipe composes the
+// existing bricks — no new backend machinery.
+export {
+  createLightFrame,
+  lightOrthoVP,
+  PCF_GLSL,
+  PCF_WGSL,
+} from './shadows.ts'
+export type {
+  LightFrame,
+} from './shadows.ts'
+
+// Task 227 — the demo's own frequency arena: the LightFrame ABI's home
+// (re-exported so a kit-bundle consumer builds its arena from one import).
+export { createFrequencyArena } from '@rune/core'
+export type { FrequencyArena } from '@rune/core'
+
+// Task 227 — the shadow camera's math (re-exported so a kit-bundle
+// consumer builds its matrices from the same import).
+export { mat4LookAt, mat4Multiply, mat4Perspective } from '@rune/math'

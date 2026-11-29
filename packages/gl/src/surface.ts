@@ -18,7 +18,7 @@
 
 import { quad } from '@rune/prims'
 import { OpCode } from '@rune/core'
-import type { TapeWriter } from '@rune/core'
+import type { TapeWriter, TextureFormat } from '@rune/core'
 
 /** Reference to an input texture: Texture (renderer) or SurfaceTexture — either works. */
 export interface TextureRef {
@@ -29,8 +29,10 @@ export interface TextureRef {
 export interface PassOptions {
   /** Uniforms: value | (props, ctx) => value (as in command()). */
   readonly uniforms?: Record<string, unknown>
-  /** Inputs: sampler name in the shader → texture/surface.
-   *  v1 WebGPU: one input per pass (texture bind group limitation). */
+  /** Inputs: sampler name in the shader → texture/surface. Task 227 —
+   *  multiple inputs ride ONE pass on both backends (the WG bind group
+   *  carries sampler@0 + tex@1..N in declaration order); every texture
+   *  the shader declares must be fed (the compile validates loudly). */
   readonly inputs?: Record<string, TextureRef>
   /** Target: a surface (undefined → canvas). */
   readonly target?: { readonly targetId: number }
@@ -42,6 +44,22 @@ export interface PassOptions {
 export interface SurfaceOptions {
   readonly width?: number
   readonly height?: number
+  /** Task 227 — THE SURFACE FORMAT (the HDR chain's axis): the color
+   *  attachment's format. Default 'rgba8unorm' (the historical shape).
+   *  'rgba16float' — the HDR currency: filterable, blendable, renderable
+   *  on both backends (GL via EXT_color_buffer_float/half_float, the
+   *  WebGL2 core context exposes both; WG — a core format). 'rgba32float'
+   *  — WG needs float32-blendable for blending; GL — EXT_float_blend.
+   *  The canonical ids come from @rune/core's catalog ('canvas' resolves
+   *  to the backend's canvas format). */
+  readonly format?: TextureFormat
+  /** Task 227 — MRT: the EXTRA color attachments' formats (attachment
+   *  1..N). Present → the target gets 1 + colors.length color attachments;
+   *  the surface's `textures` array lists every attachment's handle; the
+   *  pass fragment declares one output per @location. GL: drawBuffers at
+   *  every target bind. WG: the pipeline's targets array. Max 3 extras
+   *  (4 attachments total — the MRT contract). */
+  readonly colors?: readonly TextureFormat[]
   /** Own depth — for capture() of 3D scenes (default false). */
   readonly depth?: boolean
   /** Clear color (default — the renderer background). */
@@ -62,15 +80,18 @@ export interface SurfaceOptions {
   *  — depthBits is ignored in this mode). */
   readonly depthTexture?: boolean
   /** Task 220 — THE MSAA SURFACE: the target's sample count (4 = 4x
-  *  multisampling; default 1). The passes render into multisampled
-  *  attachments and the surface's own EXPOSED texture stays the RESOLVED
-  *  1x image — every existing reader (a presentation blit, read(), a
-  *  sampler) keeps its contract unchanged. WG: the resolve is the pass
-  *  descriptor's resolveTarget (inline, automatic); the spec has no depth
-  * resolve, so samples > 1 + depthTexture is REFUSED on the WG leg. GL:
-  *  renderbufferStorageMultisample twins + a blitFramebuffer resolve at
-  *  every pass boundary leaving the target — depthTexture RIDES FREE
-  *  (GL resolves depth too). */
+  *  multisampling; default 1). Task 227 — the SAMPLE-COUNT HONESTY: the
+  *  count is CLAMPED to the backend's supported ladder (WG's spec
+  *  vocabulary is exactly {1, 4} — a `samples: 2` surface used to create
+  *  an invalid texture and storm-pause the frame; GL probes MAX_SAMPLES).
+  *  The pass renders into multisampled attachments and the surface's own
+  *  EXPOSED texture stays the RESOLVED 1x image — every existing reader
+  *  (a presentation blit, read(), a sampler) keeps its contract unchanged.
+  *  WG: the resolve is the pass descriptor's resolveTarget (inline,
+  *  automatic); the spec has no depth resolve, so samples > 1 +
+  *  depthTexture is REFUSED on the WG leg. GL: renderbufferStorageMultisample
+  *  twins + a blitFramebuffer resolve at every pass boundary leaving the
+  *  target — depthTexture RIDES FREE (GL resolves depth too). */
   readonly samples?: number
 }
 
@@ -97,11 +118,22 @@ export interface Surface<C> {
   readonly targetId: number
   /** Surface texture — an input for subsequent passes. */
   readonly texture: { readonly textureId: number; readonly width: number; readonly height: number }
+  /** Task 227 — MRT: the color attachments in attachment order (index 0
+   *  IS `texture`); present beyond length 1 only when the surface was
+   *  created with `colors`. The compose passes bind any of them as an
+   *  input texture. */
+  readonly textures?: readonly { readonly textureId: number; readonly width: number; readonly height: number }[]
+  /** Task 227 — the surface's color format(s): attachment 0 first, then
+   *  the MRT extras (empty tail = the single-target shape). */
+  readonly formats?: readonly TextureFormat[]
   /** Task 215 (A6) — the SAMPLEABLE depth texture behind the surface's
    *  depth attachment (present only with SurfaceOptions.depthTexture):
    *  the color pass's own depth, alive after the pass — the "late
    *  downsample" source. */
   readonly depthTextureId?: number
+  /** Task 227 — the MSAA samples the surface actually rides (post-clamp —
+   *  a `samples: 2` request boots 1x on WebGPU's {1, 4} vocabulary). */
+  readonly samples?: number
   readonly width: number
   readonly height: number
   /** Fullscreen pass writing INTO this surface. */
@@ -114,7 +146,10 @@ export interface Surface<C> {
    *  Reads the contents AFTER the last executed frame (call outside
    *  the frame callback; the WebGPU path is asynchronous — mapAsync). After dispose —
    *  reject with an honest error. The result is a SurfaceRead (RGBA8, top-down,
-   *  backend parity — see SurfaceRead). Not journaled: a read is not a
+   *  backend parity — see SurfaceRead). Task 227: float targets convert
+   *  to the same RGBA8 shape (half16/f32 → clamp → u8) — the HDR chain's
+   *  compose pass is the intended reader of the native values, the CPU
+   *  read stays a diagnostic. Not journaled: a read is not a
    *  declaration and needs no replay restoration. */
   read(): Promise<SurfaceRead>
   /** Release the surface's GPU resources (target + texture).
@@ -126,6 +161,26 @@ export interface Surface<C> {
 
 /** The quad of fullscreen passes (shared by both backends). */
 export const FULLSCREEN_QUAD = quad()
+
+/** Task 227 — the canonical surface format → the GL facade's storage-format
+ *  name (the legacy 'rgba8'/'rgba16f' vocabulary the GLTextureFormat union
+ *  carries). undefined = the format has no GL surface path — the caller
+ *  refuses honestly instead of silently allocating an 8-bit twin. */
+export function surfaceFormatToGl(format: TextureFormat): 'rgba8' | 'rgba16f' | 'rgba32f' | 'r32f' | undefined {
+  switch (format) {
+    case 'rgba8unorm':
+    case 'canvas': // the GL canvas path renders RGBA8 (the documented WG asymmetry — bgra8)
+      return 'rgba8'
+    case 'rgba16float':
+      return 'rgba16f'
+    case 'rgba32float':
+      return 'rgba32f'
+    case 'r32float':
+      return 'r32f'
+    default:
+      return undefined
+  }
+}
 
 /** Generated GLSL vertex stage: feeds the quad's UV to the fragment. */
 export const PASS_VERT_GLSL = `#version 300 es

@@ -86,6 +86,13 @@ export interface DeviceOptions {
   readonly dprCap?: number
   readonly onError?: (message: string) => void
   readonly onInfo?: (message: string) => void
+  /** Task 227 — THE ROLLING CURSOR: per-draw uniform slots (the compiled
+   *  commands' ring depth). Default 4 — the device-tier default covering
+   *  the shadow pass + the main pass + a compose pass recording one mesh
+   *  command three times per frame without slot collisions; 1 pins the
+   *  legacy byte-identical frames. Desktop-class adapters get 8 when the
+   *  caller leaves it undefined and the WG tier is known-desktop. */
+  readonly drawRing?: number
   /** default true — the renderers' own ResizeObservers re-derive the
    *  backing store from the canvas CSS size + the live DPR. */
   readonly observeResize?: boolean
@@ -1514,6 +1521,10 @@ export async function createDevice(options: DeviceOptions): Promise<RenderDevice
   const liveDpr = typeof window !== 'undefined' ? window.devicePixelRatio ?? 1 : 1
   const dprOverride = options.dprCap !== undefined && liveDpr > options.dprCap ? options.dprCap : undefined
   const observeResize = options.observeResize !== false
+  // Task 227 — the ROLLING CURSOR's tier default: 4 slots cover the
+  // shadow + main + compose records of one mesh command per frame (the
+  // shadows demo's shape); 1 is the caller's byte-identical pin.
+  const drawRing = options.drawRing ?? 4
 
   if (options.backend === 'webgpu') {
     const createWg = options.createWgRenderer ?? createWebGpuRenderer
@@ -1530,6 +1541,7 @@ export async function createDevice(options: DeviceOptions): Promise<RenderDevice
           antialias: options.antialias === true,
           observeResize,
           multiDraw: false,
+          drawRing: drawRing,
         })
       } catch (error) {
         lastError = error
@@ -1548,6 +1560,7 @@ export async function createDevice(options: DeviceOptions): Promise<RenderDevice
     onGlError: onError,
     observeResize,
     multiDraw: false,
+    drawRing: drawRing,
   })
   return createGlDevice(renderer, options, clear)
 }

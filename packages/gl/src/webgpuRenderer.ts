@@ -4,11 +4,12 @@ import {
   createTapeWriter,
   createTransientPool,
   derive,
+  pickSampleCount,
   signal,
   writerView,
   OpCode,
 } from '@rune/core'
-import type { ReadableSignal, TransientPool, Journal, TransportClient, TransportFeedView } from '@rune/core'
+import type { ReadableSignal, TextureFormat, TransientPool, Journal, TransportClient, TransportFeedView } from '@rune/core'
 import { createRealGPU } from '@rune/webgpu'
 import { compileWgslSpec, createGpuExecutor, createSliceArena, createWgpuContext } from '@rune/webgpu'
 import { createUploadScheduler } from '@rune/core'
@@ -164,6 +165,13 @@ export interface WebGpuRendererOptions {
    *  batch semantics are the verbatim expansion of the per-draw calls;
    *  see the executor's run block for the two levels). */
   readonly multiDraw?: boolean
+  /** Task 227 — THE ROLLING CURSOR: per-draw uniform slices per command
+   *  (1 = the legacy fixed slice, byte-identical frames). ≥ 2 lets one
+   *  command record several times per frame (the shadow pass + the main
+   *  pass) without the records overwriting each other's uniforms. The
+   *  device tier sizes it (desktop 8 / mobile 4 / fallback 2 — the
+   *  createDevice default); a direct renderer boot opts in explicitly. */
+  readonly drawRing?: number
 }
 
 /** Storm threshold: after this many GPU errors the renderer is paused. */
@@ -209,7 +217,7 @@ export async function createWebGpuRenderer(options: WebGpuRendererOptions): Prom
   const builtinValues = createPassBuiltins() // u_time/u_resolution/u_texel of passes
   const writer = createTapeWriter(64)
   const arena: SliceArena = createSliceArena(1 << 16)
-  const wgslCtx: WgpuCompileContext = createWgpuContext(arena)
+  const wgslCtx: WgpuCompileContext = createWgpuContext(arena, options.drawRing ?? 1)
   // the executor holds THE SAME reference to the command array: compileWgslSpec appends to it.
   // Task 145: context wiring — the O(dirty) pending-upload queue (the
   // writeUniforms mark bus replaces the per-frame O(ops) tape walk).
@@ -275,17 +283,36 @@ export async function createWebGpuRenderer(options: WebGpuRendererOptions): Prom
     const height = surfaceOptions.height ?? 512
     const depth = surfaceOptions.depth ?? false
     const color = surfaceOptions.color ?? DEFAULT_SURFACE_COLOR
+    // Task 227 — THE SURFACE FORMAT: the caller's canonical id (default
+    // 'canvas' — the historical shape) rides straight into createTexture;
+    // the target follows the texture's record format (Task 196's axis
+    // reads it back at every bindTarget).
+    const format = surfaceOptions.format ?? 'canvas'
     // Canvas format: pipelines (targets: [format]) fit both the canvas
     // and the surface — no second pipeline-creation branch
-    const textureId = gpu.createTexture(width, height, 'canvas')
+    const textureId = gpu.createTexture(width, height, format)
+    // Task 227 — MRT: the extra color attachments (same size, their own
+    // formats — typically rgba16float twins of attachment 0).
+    const extraColors = surfaceOptions.colors ?? []
+    if (extraColors.length > 3) {
+      gpu.deleteTexture(textureId)
+      throw new Error(`rune: surface — ${extraColors.length} extra color attachments exceeds the 4-target MRT contract (attachment 0 + 3)`)
+    }
+    const extraTextureIds = extraColors.map(extraFormat => gpu.createTexture(width, height, extraFormat))
     // Task 220 — THE MSAA SURFACE: >1 samples renders into 4x twins and
     // resolves into the texture above (the pass descriptor's
     // resolveTarget — automatic). The spec has no DEPTH resolve: the
     // harvest texture cannot ride a multisampled surface — refused at the
     // door (the honest error beats a silently unresolvable attachment).
-    const samples = surfaceOptions.samples !== undefined && surfaceOptions.samples > 1 ? surfaceOptions.samples : 1
+    // Task 227 — THE SAMPLE-COUNT HONESTY: the request clamps to the
+    // backend's supported ladder (WebGPU's spec vocabulary is exactly
+    // {1, 4} — a `samples: 2` surface used to create an invalid texture
+    // and storm-pause the frame: the forest phone log).
+    const requestedSamples = surfaceOptions.samples !== undefined && surfaceOptions.samples > 1 ? surfaceOptions.samples : 1
+    const samples = pickSampleCount(requestedSamples, gpu.supportedSampleCounts())
     if (samples > 1 && surfaceOptions.depthTexture === true) {
       gpu.deleteTexture(textureId)
+      for (const extraTextureId of extraTextureIds) gpu.deleteTexture(extraTextureId)
       throw new Error(
         'rune: surface — samples > 1 cannot carry depthTexture on WebGPU (the spec has no depth resolve; ' +
         'depth24plus is not a valid resolveTarget). The still-camera A6 harvest needs samples: 1 — ' +
@@ -299,12 +326,20 @@ export async function createWebGpuRenderer(options: WebGpuRendererOptions): Prom
     const depthTextureId = surfaceOptions.depthTexture === true && depth
       ? gpu.createTexture(width, height, 'depth32float')
       : undefined
-    const targetId = gpu.createTarget(textureId, width, height, depth, color, depthTextureId, samples)
+    const targetId = gpu.createTarget(textureId, width, height, depth, color, depthTextureId, samples, extraTextureIds)
     let surfaceDisposed = false
+    const textures = [
+      { textureId, width, height },
+      ...extraTextureIds.map(extraTextureId => ({ textureId: extraTextureId, width, height })),
+    ]
+    const formats: readonly TextureFormat[] = [format === 'canvas' ? 'canvas' : format, ...extraColors]
     return {
       targetId,
       texture: { textureId, width, height },
+      ...(textures.length > 1 ? { textures } : {}),
+      ...(surfaceOptions.format !== undefined || extraColors.length > 0 ? { formats } : {}),
       ...(depthTextureId !== undefined ? { depthTextureId } : {}),
+      ...(samples !== requestedSamples || samples > 1 ? { samples } : {}),
       width,
       height,
       pass: (fragment: string, passOptions: PassOptions = {}) =>
@@ -313,6 +348,7 @@ export async function createWebGpuRenderer(options: WebGpuRendererOptions): Prom
         withTarget(command, targetId, captureOptions.clear !== false),
       // Task 80: readback — asynchronous (copyTextureToBuffer → submit →
       // mapAsync); the facade returns already tight RGBA top-down — like GL.
+      // Task 227: a float target converts to the same RGBA8 shape.
       read: () => {
         if (surfaceDisposed) {
           return Promise.reject(new Error('rune: surface.read() after dispose — surface already released'))
@@ -324,6 +360,7 @@ export async function createWebGpuRenderer(options: WebGpuRendererOptions): Prom
         surfaceDisposed = true
         gpu.deleteTarget(targetId)
         gpu.deleteTexture(textureId)
+        for (const extraTextureId of extraTextureIds) gpu.deleteTexture(extraTextureId)
         if (depthTextureId !== undefined) gpu.deleteTexture(depthTextureId)
       },
     }
@@ -345,8 +382,25 @@ export async function createWebGpuRenderer(options: WebGpuRendererOptions): Prom
     resolutionSource: () => readonly [number, number],
   ): WgpuCommand {
     const inputs = Object.entries(passOptions.inputs ?? {})
-    if (inputs.length > 1) {
-      throw new Error('rune: v1 WebGPU pass — a single texture input (bind group group 1); use sequential passes for chains')
+    // Task 227 — MULTIPLE PASS INPUTS: the v1 one-input restriction is
+    // lifted — the facade's group-1 bind group carries sampler@0 +
+    // tex@1..N (the executor accumulates bindTexture calls in DECLARATION
+    // order), so a pass may read as many textures as its WGSL declares at
+    // distinct @binding numbers (the compose pass of an MRT chain reads
+    // every attachment in ONE pass — sequential single-input passes would
+    // add a full pass boundary per tap). The honest check: every
+    // texture_2d the fragment declares must be fed — a missing input
+    // silently shifts the id→binding alignment (the bind group would
+    // attach the wrong texture, the loud compile error beats it).
+    const declaredNames = new Set<string>()
+    for (const m of fragment.matchAll(/var\s+(\w+)\s*:\s*texture_2d<f32>/g)) declaredNames.add(m[1]!)
+    const fedNames = new Set(inputs.map(([name]) => name))
+    const missing: string[] = []
+    for (const name of declaredNames) {
+      if (!fedNames.has(name)) missing.push(name)
+    }
+    if (missing.length > 0) {
+      throw new Error(`rune: pass — the WGSL declares texture inputs (${[...declaredNames].join(', ')}) but these were not fed: ${missing.join(', ')}; the bind group's id→binding alignment would silently shift`)
     }
     const builtins = scanBuiltins(fragment)
     const uniforms: Record<string, unknown> = { ...passOptions.uniforms }

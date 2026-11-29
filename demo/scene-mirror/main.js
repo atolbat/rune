@@ -37,8 +37,8 @@ const PROBE = PARAMS.has('probe')
 
 const shell = window.RuneDemoShell.mount({
   title: 'rune — scene store mirror',
-  desc: 'The worker-driven scene graph\'s SAB as adopted SoA stores (zero copies) — the dirty ranges both directions, live: the movers\' bytes stream to the mirror, the pools\' bytes stream back. The canvas draws the city from the store\'s own bytes.',
-  hint: 'Locally: <code>bun run demo</code> → /demo/scene-mirror/ · Bundle: <code>dist/rune-scene.esm.js</code> · The lane is the ENVIRONMENT\'s call: cross-origin isolation → the worker lane; without it (GitHub Pages serves no COOP/COEP) → the T0 lane, the same pipeline on this thread. A toggle click re-boots and re-validates either way.',
+  desc: 'The worker-driven scene graph’s SAB as adopted SoA stores (zero copies) — the dirty ranges both directions, live.',
+  hint: 'Locally: <code>bun run demo</code> → /demo/scene-mirror/ · The lane is the environment’s call (SAB vs T0).',
   defaults: { mode: 'auto' },
   onMode: () => void boot('auto'),
   onPause: () => { paused = true },

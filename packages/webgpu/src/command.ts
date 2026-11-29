@@ -87,6 +87,17 @@ export interface WgpuCommand {
 export interface WgpuCompileContext {
   readonly arena: SliceArena
   readonly commands: WgpuCommand[]
+  /** Task 227 — THE ROLLING CURSOR (per-draw uniform slices): how many
+   *  256-aligned slices every command rotates across. 1 = the legacy fixed
+   *  slice (byte-identical frames). ≥ 2: a command recorded MORE THAN ONCE
+   *  per frame (the shadow pass + the main pass, two captures) writes each
+   *  record into its OWN slice — the second record no longer overwrites
+   *  the first before the executor consumed it. The Draw op's spare
+   *  payload word carries the ring index; the executor binds the slice it
+   *  names through the dynamic offset. Ring depth must cover the maximum
+   *  number of records of ONE command inside a frame (the device tier
+   *  sizes it: desktop 8, mobile 4). */
+  readonly drawRing: number
   /** Task 145: the pending-upload queue shared with the executor — the
    *  mark bus that replaces the executor's O(ops) tape walk with an
    *  O(dirty) drain. null until the executor attaches it via
@@ -108,7 +119,8 @@ export interface WgpuCompileContext {
   nextPipelineId(): number
 }
 
-export function createWgpuContext(arena: SliceArena): WgpuCompileContext {
+export function createWgpuContext(arena: SliceArena, drawRing = 1): WgpuCompileContext {
+  const ring = Math.max(1, Math.floor(drawRing))
   let nextPipeline = 1
   const cache: PipelineCache = createPipelineCache()
   const shaderIds = new Map<string, number>()
@@ -118,6 +130,7 @@ export function createWgpuContext(arena: SliceArena): WgpuCompileContext {
   return {
     arena,
     commands,
+    drawRing: ring,
     get pendingUploads() { return pendingUploads },
     activateUploadQueue(): WgpuCommand[] {
       if (pendingUploads === null) {
@@ -155,8 +168,18 @@ interface RichCommand extends WgpuCommand {
   readonly fields: readonly WgslUniformInfo[]
   readonly sliceOffset: number
   readonly sliceBytes: number
+  /** Task 227 — the ring: one 256-aligned base per ring position (length =
+   *  the compile context's drawRing; position 0 IS sliceOffset — a ring of
+   *  1 keeps the shape byte-identical). */
+  readonly sliceOffsets: readonly number[]
   /** Actual uniform bytes (upload — without trailing padding). */
   readonly uniformBytes: number
+  /** Task 227 — the per-slot dirty flags (the upload drain walks them;
+   *  needsUpload = "any slot dirty" is the queue's membership proxy). */
+  readonly dirtySlots: Uint8Array
+  /** Task 227 — the "already in the pending queue" flag (needsUpload used
+   *  to double as it; with per-slot dirt it can't). */
+  uploadQueued: boolean
   needsUpload: boolean
   pipelineReady: boolean
 }
@@ -164,6 +187,9 @@ interface RichCommand extends WgpuCommand {
 export function compileWgslSpec(spec: WgpuDrawSpec, ctx: WgpuCompileContext): WgpuCommand {
   const reflection: WgslReflection = reflectWgsl(spec.shader.wgsl)
   const id = ctx.commands.length
+  // Task 227 — the command's own ring cursor (a plain double — % stays
+  // exact past 2^31, no wrap hazards on the ring)
+  let recordCursor = 0
   const attrOrder = orderedAttributes(reflection, spec)
   const pipelineId = ctx.pipelineOf(spec.pipeline, spec.shader.wgsl, vertexLayoutKey(attrOrder))
   // Task 193 — the storage contract: exactly ONE read-only declaration, at
@@ -186,8 +212,15 @@ export function compileWgslSpec(spec: WgpuDrawSpec, ctx: WgpuCompileContext): Wg
     throw new Error('rune: spec.storage is set but the WGSL declares no @group(2) @binding(0) var<storage, read> — the binding would be dead')
   }
   const uniformBytes = Math.max(256, reflection.uniformBytes)
-  const sliceOffset = ctx.arena.alloc(uniformBytes)
+  // Task 227 — the ROLLING CURSOR allocation: drawRing contiguous
+  // 256-aligned slices (one alloc per slice — each stays 256-aligned and
+  // the stride is exact; a single alloc of the byte total would round the
+  // WHOLE block and let the last slices overrun the allocation).
+  const sliceOffsets: number[] = []
+  for (let i = 0; i < ctx.drawRing; i++) sliceOffsets.push(ctx.arena.alloc(uniformBytes))
+  const sliceOffset = sliceOffsets[0]!
   const sliceBytes = uniformBytes
+  const dirtySlots = new Uint8Array(ctx.drawRing)
   const bindings = reflection.uniforms.map(field => ({
     name: field.name,
     shape: shapeOf(field.type ?? ''),
@@ -213,16 +246,25 @@ export function compileWgslSpec(spec: WgpuDrawSpec, ctx: WgpuCompileContext): Wg
     slice: { base: sliceOffset, size: sliceBytes },
     sliceOffset,
     sliceBytes,
+    sliceOffsets,
     uniformBytes: usedBytes,
+    dirtySlots,
+    uploadQueued: false,
     needsUpload: true,
     pipelineReady: false,
     lastProps: undefined,
     record(props: unknown, frameCtx: { time: number; dt: number; aspect: number }, writer: TapeWriter): void {
       command.lastProps = props
-      writeUniforms(command as RichCommand, ctx.arena, spec, props, frameCtx, ctx.pendingUploads)
+      // Task 227 — the ring cursor: consecutive records rotate through the
+      // slices; the Draw op's spare payload word (b) carries the index the
+      // executor binds back (the last drawRing records are simultaneously
+      // live — size the ring to the frame's worst case).
+      const ringIndex = recordCursor % ctx.drawRing
+      recordCursor = recordCursor + 1
+      writeUniforms(command as RichCommand, ctx.arena, spec, props, frameCtx, ctx.pendingUploads, ringIndex)
       const count = resolveNumber(spec.count, props, frameCtx)
       const instances = spec.instances === undefined ? 1 : resolveNumber(spec.instances, props, frameCtx)
-      writer.emit(OpCode.Draw, id, 0, count, instances)
+      writer.emit(OpCode.Draw, id, ringIndex, count, instances)
     },
   } as RichCommand
 
@@ -230,7 +272,10 @@ export function compileWgslSpec(spec: WgpuDrawSpec, ctx: WgpuCompileContext): Wg
   // Task 145: born-dirty registration on the queue (it exists only after the
   // executor activated it — the renderer compiles lazily, after activation).
   const queue = ctx.pendingUploads
-  if (queue !== null) queue.push(command)
+  if (queue !== null) {
+    ;(command as RichCommand).uploadQueued = true
+    queue.push(command)
+  }
   return command
 }
 
@@ -318,12 +363,17 @@ function writeUniforms(
   props: unknown,
   frameCtx: { time: number; dt: number; aspect: number },
   queue: WgpuCommand[] | null,
+  // Task 227 — the ROLLING CURSOR: this record's ring position — the
+  // fields write into THAT slice, and ITS dirty flag is the one that
+  // marks (the last record of a command no longer dirties the slice an
+  // earlier in-flight draw is about to consume).
+  ringIndex = 0,
 ): void {
   const fields = command.fields
   const uniforms = spec.uniforms
   if (uniforms === undefined) return
   const floats = arena.floats
-  const sliceOffset = command.sliceOffset
+  const sliceOffset = command.sliceOffsets[ringIndex] ?? command.sliceOffset
   const fieldCount = fields.length
   for (let f = 0; f < fieldCount; f++) {
     const field = fields[f]
@@ -396,10 +446,7 @@ function writeUniforms(
           changed = true
         }
       }
-      if (changed && queue !== null && !command.needsUpload) {
-        command.needsUpload = true
-        queue.push(command)
-      } else if (changed) command.needsUpload = true
+      if (changed) markSlotDirty(command, ringIndex, queue)
       continue
     }
     for (let at = 0; at < lanes; at++) {
@@ -419,10 +466,20 @@ function writeUniforms(
         changed = true
       }
     }
-    if (changed && queue !== null && !command.needsUpload) {
-      command.needsUpload = true
-      queue.push(command)
-    } else if (changed) command.needsUpload = true
+    if (changed) markSlotDirty(command, ringIndex, queue)
+  }
+}
+
+/** Task 227 — the per-slot dirty mark: the ring position's flag rides up
+ *  (needsUpload stays the "any slot dirty" summary), and the command
+ *  enters the pending queue once (uploadQueued — the executor's drain
+ *  clears it after walking the slots). */
+function markSlotDirty(command: RichCommand, ringIndex: number, queue: WgpuCommand[] | null): void {
+  command.dirtySlots[ringIndex] = 1
+  command.needsUpload = true
+  if (queue !== null && !command.uploadQueued) {
+    command.uploadQueued = true
+    queue.push(command)
   }
 }
 

@@ -3,6 +3,7 @@
 
 import type { GLFacade, GLImageSource, GLTextureFormat } from './facade.ts'
 import { reflectGlsl } from './glslReflect.ts'
+import { glSampleCountLadder } from '@rune/core'
 
 interface ProgramRecord {
   readonly program: WebGLProgram
@@ -106,6 +107,12 @@ interface TargetRecord {
   readonly msaaColorRb: WebGLRenderbuffer | null
   readonly msaaDepthRb: WebGLRenderbuffer | null
   readonly samples: number
+  /** Task 227 — MRT: the EXTRA color attachments (attachment 1..N-1):
+   *  the caller's textures + the FBO's own attachment constants + the
+   *  MSAA twins (null on 1x targets). drawBuffers rides the full list at
+   *  every bindTarget; the resolve blits per attachment. */
+  readonly extraTextureIds: readonly number[]
+  readonly extraColorRbs: readonly (WebGLRenderbuffer | null)[]
 }
 
 /** Task 161 — THE PROGRAM-BINARY CACHE POISON: on ARM Mali drivers the
@@ -218,6 +225,17 @@ export function createRealGL(
     } catch {
       anisoMax = 1
     }
+  }
+  // Task 227 — the sample-count honesty: the context's MAX_SAMPLES report
+  // (ES 3.0 core guarantees ≥ 4 for the framebuffer sample count; the
+  // mock-GL environments return 0 — the ladder floor is 1, so the probe
+  // degrades honestly to "1x only" there and the MSAA surfaces fail at
+  // their completeness check exactly like before).
+  let maxSamples = 4
+  try {
+    maxSamples = Math.max(1, (gl.getParameter(gl.MAX_SAMPLES) as number) || 4)
+  } catch {
+    maxSamples = 4
   }
   // Task 163 — KHR_parallel_shader_compile: non-blocking compile+link.
   // With the extension the driver defers shader compilation to background
@@ -1125,12 +1143,23 @@ export function createRealGL(
     depthBits?: 16 | 24 | 32,
     depthTextureId?: number,
     samples?: number,
+    extraColorTextureIds?: readonly number[],
   ): number {
     // Task 220 — THE MSAA SURFACE: >1 = the multisampled target. WebGL2
     // core guarantees MAX_SAMPLES ≥ 4; a driver that still refuses the
     // storage leaves the MSAA FBO incomplete and the honest throw below
     // fires (the caller's capability ladder catches it and re-boots 1x).
     const targetSamples = samples !== undefined && samples > 1 ? samples : 1
+    // Task 227 — MRT: the extra color attachments. Caller-owned textures,
+    // same size as attachment 0, max 3 extras (4 attachments total).
+    const extraIds = extraColorTextureIds ?? []
+    if (extraIds.length > 3) {
+      throw new Error(`rune: createTarget — ${extraIds.length} extra color attachments exceeds the 4-target MRT contract (attachment 0 + 3)`)
+    }
+    for (const extraId of extraIds) {
+      const extraMeta = textureMeta.get(extraId)
+      if (extraMeta === undefined) throw new Error(`rune: createTarget — extra color texture ${extraId} not found`)
+    }
     // Task 221 — THE DEPTH-FORMAT PARITY LAW (the phone field report's
     // «на вебгл ничего не рендерится вообще» + the log's
     // «GL error: INVALID_OPERATION — an error accumulated in the last
@@ -1157,6 +1186,11 @@ export function createRealGL(
     let attachedDepthTexture = false
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, textures.get(textureId) ?? null, 0)
+    // Task 227 — MRT: the extra attachments land at COLOR_ATTACHMENT1..N.
+    const EXTRA_ATTACHMENTS = [gl.COLOR_ATTACHMENT1, gl.COLOR_ATTACHMENT2, gl.COLOR_ATTACHMENT3]
+    for (let e = 0; e < extraIds.length; e++) {
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, EXTRA_ATTACHMENTS[e]!, gl.TEXTURE_2D, textures.get(extraIds[e]!) ?? null, 0)
+    }
     if (depth) {
       // Task 215 (A6 — the depth-reuse harvest): the caller's OWN depth
       // texture as the attachment — renderable AND sampleable (the color
@@ -1203,15 +1237,31 @@ export function createRealGL(
     let msaaFbo: WebGLFramebuffer | null = null
     let msaaColorRb: WebGLRenderbuffer | null = null
     let msaaDepthRb: WebGLRenderbuffer | null = null
+    const extraColorRbs: (WebGLRenderbuffer | null)[] = []
     if (targetSamples > 1) {
       msaaFbo = gl.createFramebuffer()
       if (msaaFbo === null) throw new Error('rune: createFramebuffer returned null')
       msaaColorRb = gl.createRenderbuffer()
-      if (msaaColorRb === null) throw new Error('rune: createRenderbuffer returned null')
+      if (msaaColorRb === null) throw new Error('rune: createFramebuffer returned null')
       gl.bindRenderbuffer(gl.RENDERBUFFER, msaaColorRb)
-      gl.renderbufferStorageMultisample(gl.RENDERBUFFER, targetSamples, gl.RGBA8, width, height)
+      // Task 227 — the FORMAT-AWARE MSAA COLOR TWIN: the renderbuffer's
+      // internalFormat follows the caller's color texture (the HDR chain's
+      // rgba16f rides 4x MSAA too — EXT_color_buffer_float renderable); the
+      // 220 shape hardcoded RGBA8, which silently downgraded an HDR surface's
+      // resolve (a 16F texture resolved from an 8-bit twin).
+      const colorInternal = formatInfo(textureMeta.get(textureId)?.format ?? 'rgba8').internalFormat
+      gl.renderbufferStorageMultisample(gl.RENDERBUFFER, targetSamples, colorInternal, width, height)
       gl.bindFramebuffer(gl.FRAMEBUFFER, msaaFbo)
       gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, msaaColorRb)
+      for (let e = 0; e < extraIds.length; e++) {
+        const extraRb = gl.createRenderbuffer()
+        if (extraRb === null) throw new Error('rune: createRenderbuffer returned null')
+        const extraInternal = formatInfo(textureMeta.get(extraIds[e]!)?.format ?? 'rgba8').internalFormat
+        gl.bindRenderbuffer(gl.RENDERBUFFER, extraRb)
+        gl.renderbufferStorageMultisample(gl.RENDERBUFFER, targetSamples, extraInternal, width, height)
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER, EXTRA_ATTACHMENTS[e]!, gl.RENDERBUFFER, extraRb)
+        extraColorRbs.push(extraRb)
+      }
       if (depth) {
         msaaDepthRb = gl.createRenderbuffer()
         if (msaaDepthRb === null) throw new Error('rune: createRenderbuffer returned null')
@@ -1224,6 +1274,7 @@ export function createRealGL(
         gl.bindFramebuffer(gl.FRAMEBUFFER, currentTarget === 0 ? null : targets.get(currentTarget)?.fbo ?? null)
         if (msaaDepthRb !== null) gl.deleteRenderbuffer(msaaDepthRb)
         if (msaaColorRb !== null) gl.deleteRenderbuffer(msaaColorRb)
+        for (const extraRb of extraColorRbs) { if (extraRb !== null) gl.deleteRenderbuffer(extraRb) }
         gl.deleteFramebuffer(msaaFbo)
         if (depthRenderbuffer !== null) gl.deleteRenderbuffer(depthRenderbuffer)
         gl.deleteFramebuffer(fbo)
@@ -1256,6 +1307,7 @@ export function createRealGL(
         if (probeError !== 0) {
           if (msaaDepthRb !== null) gl.deleteRenderbuffer(msaaDepthRb)
           if (msaaColorRb !== null) gl.deleteRenderbuffer(msaaColorRb)
+          for (const extraRb of extraColorRbs) { if (extraRb !== null) gl.deleteRenderbuffer(extraRb) }
           gl.deleteFramebuffer(msaaFbo)
           if (depthRenderbuffer !== null) gl.deleteRenderbuffer(depthRenderbuffer)
           gl.deleteFramebuffer(fbo)
@@ -1273,6 +1325,7 @@ export function createRealGL(
       // Cleanup: the created FBO and renderbuffer are garbage
       if (msaaDepthRb !== null) gl.deleteRenderbuffer(msaaDepthRb)
       if (msaaColorRb !== null) gl.deleteRenderbuffer(msaaColorRb)
+      for (const extraRb of extraColorRbs) { if (extraRb !== null) gl.deleteRenderbuffer(extraRb) }
       if (msaaFbo !== null) gl.deleteFramebuffer(msaaFbo)
       if (depthRenderbuffer !== null) gl.deleteRenderbuffer(depthRenderbuffer)
       gl.deleteFramebuffer(fbo)
@@ -1294,8 +1347,18 @@ export function createRealGL(
       msaaColorRb,
       msaaDepthRb,
       samples: targetSamples,
+      extraTextureIds: extraIds,
+      extraColorRbs,
     })
     return id
+  }
+
+  /** Task 227 — the sample-count honesty: the context's MAX_SAMPLES report
+   *  as a powers-of-two ladder (1 first). ES 3.0 core guarantees ≥ 4; GL
+   *  genuinely supports 2x where the driver reports it (the WG vocabulary
+   *  does not — the two ladders answer pickSampleCount separately). */
+  function supportedSampleCounts(): readonly number[] {
+    return glSampleCountLadder(maxSamples)
   }
 
   /** Task 220 — THE MSAA RESOLVE: blitFramebuffer (READ: the target's 4x
@@ -1304,13 +1367,30 @@ export function createRealGL(
    *  — the only legal filter for a multisampled resolve with depth. The
    *  caller re-binds its own target afterwards (the resolve does not
    *  pretend to know the next binding); bindings here are restored to the
-   *  CURRENT target's own fbo (or the canvas). */
+   *  CURRENT target's own fbo (or the canvas). Task 227 — MRT: the blit
+   *  walks the attachments ONE AT A TIME (readBuffer/drawBuffer scoped
+   *  blits — blitFramebuffer writes the draw framebuffer's draw-buffer
+   *  list, and one blit per attachment keeps the depth resolve leg
+   *  identical to the single-target shape). */
   function resolveMsaaTarget(target: TargetRecord): void {
     if (target.msaaFbo === null) return
     const mask = target.depthTexture ? gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT : gl.COLOR_BUFFER_BIT
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, target.msaaFbo)
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, target.fbo)
+    // attachment 0 rides the legacy single blit (the depth leg included);
+    // the MRT extras blit per attachment afterwards.
     gl.blitFramebuffer(0, 0, target.width, target.height, 0, 0, target.width, target.height, mask, gl.NEAREST)
+    if (typeof gl.readBuffer === 'function' && typeof gl.drawBuffers === 'function') {
+      for (let e = 0; e < target.extraTextureIds.length; e++) {
+        gl.readBuffer(gl.COLOR_ATTACHMENT0 + e + 1)
+        gl.drawBuffers([gl.COLOR_ATTACHMENT0 + e + 1])
+        gl.blitFramebuffer(0, 0, target.width, target.height, 0, 0, target.width, target.height, gl.COLOR_BUFFER_BIT, gl.NEAREST)
+      }
+      // restore the attachment scoping the target's own drawBuffers list
+      // (bindTarget re-issues it anyway; the explicit restore keeps the
+      // 1x canvas reads honest if the caller reads between blits).
+      gl.readBuffer(gl.COLOR_ATTACHMENT0)
+    }
     gl.bindFramebuffer(gl.FRAMEBUFFER, currentTarget === 0 ? null : targets.get(currentTarget)?.fbo ?? null)
   }
 
@@ -1360,6 +1440,11 @@ export function createRealGL(
         canvasHeight = bufferH
       }
       gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+      // Task 227 — MRT: the canvas draws through BACK — restore the default
+      // draw-buffer list (a target's drawBuffers state is per-FBO, but the
+      // readBuffer scoping the resolve blits left behind is global).
+      // typeof-guarded: the mock-GL test environments implement a subset.
+      if (typeof gl.readBuffer === 'function') gl.readBuffer(gl.BACK)
       gl.viewport(0, 0, canvasWidth, canvasHeight)
       return
     }
@@ -1382,11 +1467,26 @@ export function createRealGL(
         gl.bindTexture(gl.TEXTURE_2D, null)
         unitTextures.delete(unit)
       }
+      // Task 227 — MRT: the extra attachments ride the same law.
+      for (const extraTextureId of target.extraTextureIds) {
+        if (boundId === extraTextureId) {
+          gl.activeTexture(gl.TEXTURE0 + unit)
+          gl.bindTexture(gl.TEXTURE_2D, null)
+          unitTextures.delete(unit)
+        }
+      }
     }
     // Task 220 — an MSAA target binds its 4x RENDER fbo (the passes draw
     // into the renderbuffers); the target's own fbo stays the RESOLVE side.
     gl.bindFramebuffer(gl.FRAMEBUFFER, target.msaaFbo !== null ? target.msaaFbo : target.fbo)
     gl.viewport(0, 0, target.width, target.height)
+    // Task 227 — MRT: the draw-buffer list rides the target (a per-FBO
+    // state — re-asserted at every bind so a fragment stage writing
+    // @location(i) lands in attachment i; the single-target list is
+    // [COLOR_ATTACHMENT0], byte-identical to the default).
+    if (target.extraTextureIds.length > 0 && typeof gl.drawBuffers === 'function') {
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1, gl.COLOR_ATTACHMENT2, gl.COLOR_ATTACHMENT3].slice(0, 1 + target.extraTextureIds.length))
+    }
     if (clear) {
       gl.clearColor(target.color[0], target.color[1], target.color[2], target.color[3])
       if (target.depth) {
@@ -1423,6 +1523,14 @@ export function createRealGL(
     }
     const w = target.width
     const h = target.height
+    // Task 227 — THE FORMAT-AWARE READBACK (the WG twin): a float target
+    // (rgba16f — the HDR chain's currency) reads its NATIVE values
+    // (RGBA/FLOAT — the EXT_color_buffer_float read path) and converts to
+    // the unified RGBA8 SurfaceRead shape (f32 → clamp → u8). A readback
+    // of a float FBO with RGBA/UNSIGNED_BYTE is GL_INVALID_OPERATION —
+    // the pair must match the attachment.
+    const metaFormat = textureMeta.get(target.textureId)?.format ?? 'rgba8'
+    const floatTarget = metaFormat === 'rgba16f' || metaFormat === 'rgba32f'
     // Task 220 — an MSAA target reads its RESOLVED image: resolve first (a
     // read with the loop parked ON the multisampled target — the resolve
     // normally rides the pass boundary away, this is the boundary-less
@@ -1430,6 +1538,29 @@ export function createRealGL(
     if (target.msaaFbo !== null) resolveMsaaTarget(target)
     // The FBO binding does not leak: we read in our own binding, restore the previous one after.
     gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo)
+    if (floatTarget) {
+      const f32 = new Float32Array(w * h * 4)
+      try {
+        gl.readPixels(0, 0, w, h, gl.RGBA, gl.FLOAT, f32)
+      } finally {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, currentTarget === 0 ? null : targets.get(currentTarget)?.fbo ?? null)
+      }
+      const rowBytes = w * 4
+      const out = new Uint8Array(rowBytes * h)
+      for (let y = 0; y < h; y++) {
+        const srcRow = (h - 1 - y) * w * 4 // GL row 0 = bottom → flip
+        const dst = y * rowBytes
+        for (let p = 0; p < w; p++) {
+          const s = srcRow + p * 4
+          const d = dst + p * 4
+          for (let c = 0; c < 4; c++) {
+            const v = f32[s + c]!
+            out[d + c] = v !== v ? 0 : Math.max(0, Math.min(255, Math.round(v * 255)))
+          }
+        }
+      }
+      return out
+    }
     const rowBytes = w * 4
     const bottomUp = new Uint8Array(rowBytes * h)
     try {
@@ -1635,6 +1766,8 @@ export function createRealGL(
     // textures stay the CALLER's own — deleteTexture's business).
     if (target.msaaColorRb !== null) gl.deleteRenderbuffer(target.msaaColorRb)
     if (target.msaaDepthRb !== null) gl.deleteRenderbuffer(target.msaaDepthRb)
+    // Task 227 — MRT: the extra attachments' twins ride the same list.
+    for (const extraRb of target.extraColorRbs) { if (extraRb !== null) gl.deleteRenderbuffer(extraRb) }
     if (target.msaaFbo !== null) gl.deleteFramebuffer(target.msaaFbo)
     gl.deleteFramebuffer(target.fbo)
     targets.delete(targetId)
@@ -2116,6 +2249,7 @@ export function createRealGL(
     ...(multiDrawExt !== null ? { multiDrawArraysInstanced } : {}),
     ...(multiDrawElementsExtFn !== undefined ? { multiDrawElementsInstanced } : {}),
     createTarget,
+    supportedSampleCounts,
     bindTarget,
     readTargetPixels,
     deleteTexture,

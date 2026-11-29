@@ -123,6 +123,7 @@ export function createResourceSessionGPU(raw: GPUFacade, journal: ResourceJourna
     // not a resource; the journal does not model it, the renderer re-applies
     // it after recovery).
     setCanvasClearColor: (color, depth) => raw.setCanvasClearColor(color, depth),
+    supportedSampleCounts: () => raw.supportedSampleCounts(),
 
     createTexture: (width, height, format, options) => {
       const rawId = raw.createTexture(width, height, format, options)

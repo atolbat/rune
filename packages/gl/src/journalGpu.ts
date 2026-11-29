@@ -64,6 +64,7 @@ export function withJournalGpu(gpu: GPUFacade, journal: Journal): GPUFacade {
     // createWebGpuRenderer re-applies it on the fresh facade after recovery;
     // the clear is policy, not a resource declaration).
     setCanvasClearColor: (color, depth) => gpu.setCanvasClearColor(color, depth),
+    supportedSampleCounts: () => gpu.supportedSampleCounts(),
     createTexture: (width, height, format, options) => {
       const id = gpu.createTexture(width, height, format, options)
       // Task 57: format is saved in the op — on replay on WebGPU it is passed as
