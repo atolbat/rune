@@ -185,7 +185,7 @@ console.log(`WG leg (informational, the SwiftShader present-death): shot=${wg.sh
 const TECHS = (process.env.TECHS ?? '').split(',').map(x => x.trim()).filter(Boolean)
 let techsOk = true
 for (const t of TECHS) {
-  const extra = t === 'taa' ? '&taa=1' : (t === 'csmdebug' ? '&tech=csm&debug=cascade' : `&tech=${t}`)
+  const extra = t === 'taa' ? '&taa=1' : (t === 'csmdebug' ? '&tech=csm&debug=cascade' : (t === 'high' ? '&q=high' : `&tech=${t}`))
   const wgt = await drive('webgpu', extra)
   const glt = await drive('webgl2', extra)
   const okT = m => m.shotLen > 5000 && m.pageErrors === 0 && m.sinkErrs === 0

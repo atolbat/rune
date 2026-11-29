@@ -33,15 +33,32 @@ import {
 
 const MODE_NAMES = { webgl2: 'WebGL2', webgpu: 'WebGPU' }
 const PARAMS = new URLSearchParams(location.search)
-const SHADOW_SIZE = 2048
-const HDR_SIZE = 900
+// SHADOW_SIZE / HDR_SIZE are mutable quality-tier vars (set in applyQuality())
 const EXPOSURE = 0.9
 const BOX_COUNT = Math.max(1, Math.min(48, Number(PARAMS.get('boxes')) || 24))
 const TECH_LIST = ['pcf', 'pcss', 'vsm', 'csm']
-const TECH = TECH_LIST.includes(PARAMS.get('tech')) ? PARAMS.get('tech') : 'pcf'
-const TAA = PARAMS.get('taa') === '1'
-const DEBUG_CASCADE = PARAMS.get('debug') === 'cascade'
+// MUTABLE technique state — the buttons set these and re-boot (the field
+// log: seven boots all tech=pcf while the URL had accumulated tech=csm —
+// the old consts never let a click take effect without a full reload)
+let TECH = TECH_LIST.includes(PARAMS.get('tech')) ? PARAMS.get('tech') : 'pcf'
+let TAA = PARAMS.get('taa') === '1'
+let DEBUG_CASCADE = PARAMS.get('debug') === 'cascade'
 const TECH_ID = { pcf: 0, pcss: 1, vsm: 2, csm: 3 }
+// THE QUALITY TIER: auto → low on the coarse-pointer / small screens (the
+// field phone: 360×664 @ DPR 3 — the full 2048² shadow + 900² HDR + the
+// full-DPR canvas was the reported "слишком медленно"). ?q=low|high|auto.
+const QUALITY_PARAM = PARAMS.get('q')
+let QUALITY = QUALITY_PARAM === 'low' || QUALITY_PARAM === 'high'
+  ? QUALITY_PARAM
+  : ((typeof matchMedia !== 'undefined' && matchMedia('(pointer: coarse)').matches) || (typeof screen !== 'undefined' && Math.min(screen.width, screen.height) < 700) ? 'low' : 'high')
+let SHADOW_SIZE = 2048
+let HDR_SIZE = 900
+let DPR_CAP = 2
+function applyQuality() {
+  if (QUALITY === 'low') { SHADOW_SIZE = 1024; HDR_SIZE = 600; DPR_CAP = 1.5 }
+  else { SHADOW_SIZE = 2048; HDR_SIZE = 900; DPR_CAP = 2 }
+}
+applyQuality()
 // the demo's fixed cascade splits over the camera frustum [0.1..100]:
 // the near slice owns the boxes, the far one owns the long shadow tails
 const CASCADE_SPLITS = [0.1, 6, 18, 60]
@@ -65,6 +82,7 @@ const shell = window.RuneDemoShell.mount({
 function refreshTechBar() {
   for (const b of document.querySelectorAll('#tech-bar button')) {
     const t = b.dataset.tech
+    if (t === 'q') { b.textContent = `Q·${QUALITY.toUpperCase()}`; continue }
     const on = t === TECH || (t === 'taa' && TAA) || (t === 'debug' && DEBUG_CASCADE)
     b.style.background = on ? '#2a6f9f' : '#1a2030'
     b.style.color = on ? '#fff' : '#9fc'
@@ -82,9 +100,10 @@ function refreshTechBar() {
     b.style.cssText = 'padding:4px 10px;border-radius:6px;border:1px solid #456;background:#1a2030;color:#9fc;font:600 11px system-ui;cursor:pointer'
     b.onclick = () => {
       const u = new URL(location)
-      if (tech === 'taa') u.searchParams.set('taa', TAA ? '0' : '1')
-      else if (tech === 'debug') u.searchParams.set('debug', DEBUG_CASCADE ? 'none' : 'cascade')
-      else u.searchParams.set('tech', tech)
+      if (tech === 'taa') { TAA = !TAA; u.searchParams.set('taa', TAA ? '1' : '0') }
+      else if (tech === 'debug') { DEBUG_CASCADE = !DEBUG_CASCADE; u.searchParams.set('debug', DEBUG_CASCADE ? 'cascade' : 'none') }
+      else if (tech === 'q') { QUALITY = QUALITY === 'low' ? 'high' : 'low'; applyQuality(); u.searchParams.set('q', QUALITY) }
+      else { TECH = tech; u.searchParams.set('tech', tech) }
       history.replaceState(null, '', u)
       void boot(shell.mode)
     }
@@ -93,6 +112,7 @@ function refreshTechBar() {
   for (const t of TECH_LIST) mkBtn(t.toUpperCase(), t, `the ${t} technique`)
   mkBtn('TAA', 'taa', 'the temporal accumulation overlay (L9)')
   mkBtn('CASDEBUG', 'debug', 'tint the CSM cascades')
+  mkBtn(`Q·${QUALITY.toUpperCase()}`, 'q', 'the quality tier: shadow/HDR size + DPR cap')
   document.body.append(bar)
 }
 refreshTechBar()
@@ -111,6 +131,7 @@ await boot(shell.mode)
 
 async function boot(mode) {
   const seq = ++bootSeq
+  applyQuality()
   refreshTechBar()
   if (active !== null) {
     try { active.stop() } catch { /* the context may have died with the canvas */ }
@@ -120,7 +141,7 @@ async function boot(mode) {
   const canvas = document.createElement('canvas')
   canvas.id = 'canvas'
   shell.slot.append(canvas)
-  shell.log.event(`Booting: ${MODE_NAMES[mode] ?? mode} · tech=${TECH}${TAA ? '+taa' : ''}`)
+  shell.log.event(`Booting: ${MODE_NAMES[mode] ?? mode} · tech=${TECH}${TAA ? '+taa' : ''} · q=${QUALITY} (shadow ${SHADOW_SIZE}², hdr ${HDR_SIZE}², dpr≤${DPR_CAP})`)
   try {
     if (mode === 'webgpu') {
       if (typeof navigator === 'undefined' || !('gpu' in navigator)) throw new Error('WebGPU is not available in this browser — switch the toggle to WebGL2')
@@ -314,6 +335,7 @@ async function bootWebGPU(canvas, seq) {
     clear: { color: [0.06, 0.07, 0.1, 1], depth: 1 },
     observeResize: false,
     drawRing: 4,
+    dpr: DPR_CAP, // the quality tier caps the canvas resolution (the compose/resolve fill)
     onGpuError: (message) => { shell.log.error(`GPU: ${message}`) },
   })
   return wire(renderer, canvas, seq)
@@ -325,6 +347,7 @@ function bootWebGL2(canvas, seq) {
     clear: { color: [0.06, 0.07, 0.1, 1], depth: 1 },
     observeResize: false,
     drawRing: 4,
+    dpr: DPR_CAP,
     onGlError: (message) => { shell.log.error(`GL: ${message}`) },
   })
   return wire(renderer, canvas, seq)
@@ -377,11 +400,11 @@ function wire(renderer, canvas, seq) {
   const csmGeo = TECH === 'csm' ? buildSceneCsm(scene) : null
   // u_mode: x = the slope-bias factor, y = the shadow-map texel, z = the
   // constant depth bias, w = the pcf radius
-  const modeVec = new Float32Array([1.5, 1 / SHADOW_SIZE, 0.002, 0.5])
+  const modeVec = new Float32Array([1.5, 1 / SHADOW_SIZE, 0.0006, 0.5])
   // u_mode2: x = the normal-offset scale (~2 shadow-map texels in world
   // units — the Evergine rule: the bias measured in shadow-map texels),
   // y = the cascade debug tint
-  const mode2Vec = new Float32Array([2.0 * (32 / SHADOW_SIZE), DEBUG_CASCADE ? 1 : 0, 0, 0])
+  const mode2Vec = new Float32Array([1.0 * (32 / SHADOW_SIZE), DEBUG_CASCADE ? 1 : 0, 0, 0])
   // u_tech: x = the mode id, y = the light world diameter (the PCSS),
   // z = the VSM variance epsilon, w = the max penumbra texels
   const techVec = new Float32Array([TECH_ID[TECH], 0.5, 3e-5, 14])
@@ -597,7 +620,7 @@ function wire(renderer, canvas, seq) {
         const p = {
           shadowCenter: at(sh, 512, 512),
           shadowCorner: at(sh, 60, 60),
-          hdrCenter: at(hd, 450, 450),
+          hdrCenter: at(hd, hd.width >> 1, hd.height >> 1),
         }
         window.__runeProbe = p
         shell.log.info(`probe ${JSON.stringify(p)}`)

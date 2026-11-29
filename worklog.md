@@ -2701,3 +2701,29 @@ THE LIVE-DISCOVERED KIT FACTS (the two classic footguns, now documented in the c
 
 THE GATES: the base pcf run unchanged green (PROBE-GATE OK 112/97/140, WGSL-AUDIT OK, GL errors=0); the TECHS loop drives pcss/vsm/csm/taa(+csmdebug) on both backends — all GATE TECH OK (zero errors, non-blank shots, the WGSL audit per tech's active shader set: the WG mesh/CSM/blur/resolve variants all compile clean). The probe bands are informational for the techs (the map meaning changes: the VSM blur mixes depths, the CSM atlas probes land in the far-quadrant off-geometry regions — both verified legit via the dumps/crops).
 THE VISUAL: the VSM crop = the soft shadows with the honest bleeding; the csmdebug crop = the blue far zone / the green mid zone with the shadows rendered in ALL cascades; the TAA shot is the richest canvas (the resolved image on screen).
+
+## Task 227k — the field triage: the working buttons, the quality tier, the contact leak
+
+THE FIELD LOG (Android 10, DPR 3, WebGPU) caught three things:
+
+1. **THE BUTTONS WERE DEAD** — the log shows seven re-boots in 20 s, every one `tech=pcf`,
+   while the URL had accumulated `tech=csm&taa=1&debug=cascade`: TECH/TAA/DEBUG were frozen
+   module consts, the clicks only re-booted with the same values. The state is now mutable
+   (`let TECH/TAA/DEBUG_CASCADE`), the buttons set it, replaceState the URL and re-boot —
+   the boot line proves the clicked tech.
+2. **THE QUALITY TIER** (`?q=auto|low|high`, the Q button): auto → low on coarse-pointer /
+   small screens (the field phone). low = shadow 1024² · HDR 600² · DPR cap 1.5 (the kit's
+   `options.dpr` — Task 216's mutable channel); high = 2048² / 900² / cap 2. The compose and
+   resolve fill costs ride the canvas resolution — the DPR cap is the big mobile win.
+   The container's scratch now runs auto→low by default (what the phones see) and a `high`
+   round gates the full tier; both green, the depths normalize (the bands hold).
+3. **THE CONTACT LEAK** («освещенная линия у основания со стороны тени») — the classic
+   peter-panning from OUR OWN L2: the 2-texel normal offset lifted the ground's lookup ~3 cm
+   up, which slides the sample ~2 texels horizontally toward the sun — past the shadow
+   silhouette at the box base. Offset 2→1 texel, the constant bias 0.002→0.0006 (the
+   front-face cull already owns the acne — the fat bias only peter-pans the edge). The 4×
+   crop of the box bases: the shadows attach cleanly, no acne regression.
+
+Also noted from the field: the FIRST load's probe read zeros (the WG readback race on the
+real device — the later boots' probes were 109/86/140 healthy); not actionable in-container,
+watched on the next log.
