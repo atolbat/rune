@@ -1,6 +1,9 @@
 // demo/shadows (Task 227) — sun shadows over the HalfFloat chain:
-//   shadow pass — the depth encoder draws the scene into a 1024² rgba16float
-//                 surface (the shadow map; the depth test keeps the nearest)
+//   shadow pass — the depth encoder draws the scene into a 2048² rgba16float
+//                 surface (the shadow map; the depth test keeps the nearest).
+//                 2048 over 1024: the rotating sun sweeps the map's texel
+//                 grid across the boxes — a ±1-texel shadow-length breathing
+//                 is inherent; halving the texel halves the amplitude
 //   mesh pass   — forward shading with a 3×3 PCF over that map into an HDR
 //                 rgba16float surface
 //   compose     — ACES tonemap → the canvas (one canvas pass per frame)
@@ -13,7 +16,7 @@ import { shadowDepthShadersGL, shadowDepthWGSL, meshShadersGL, meshShadersWG, co
 
 const MODE_NAMES = { webgl2: 'WebGL2', webgpu: 'WebGPU' }
 const PARAMS = new URLSearchParams(location.search)
-const SHADOW_SIZE = 1024
+const SHADOW_SIZE = 2048
 const HDR_SIZE = 900
 const EXPOSURE = 0.9
 const BOX_COUNT = Math.max(1, Math.min(48, Number(PARAMS.get('boxes')) || 24))
@@ -165,10 +168,10 @@ function wire(renderer, canvas, seq) {
   const lightVP = new Float32Array(16)
 
   const attrs = { position: { data: scene.positions, size: 3 }, normal: { data: scene.normals, size: 3 }, acolor: { data: scene.colors, size: 3 } }
-  // u_mode: x = the normal-offset scale (≈1.5 shadow-map texels in world
-  // units), y = the shadow-map texel, z = the constant depth bias, w = the
-  // PCF radius
-  const modeVec = new Float32Array([0, 1 / SHADOW_SIZE, 0.0025, 0.5])
+  // u_mode: x = the slope-bias factor (the dFdx-scaled bias for the
+  // grazing surfaces), y = the shadow-map texel, z = the constant depth
+  // bias, w = the PCF radius
+  const modeVec = new Float32Array([1.5, 1 / SHADOW_SIZE, 0.002, 0.5])
 
   const readVec = (slot, out) => {
     for (let i = 0; i < 4; i++) out[i] = freq.frame.readFloat(slot, i)

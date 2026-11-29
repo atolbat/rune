@@ -2665,3 +2665,11 @@ THE USER'S ROUND: «заработало; края немного блюрены
    - scripts/ship.sh: THE RITUAL — build → the scratch → the gates (GATE GL, GATE WGSL, PROBE-GATE) → only then commit+push; any FAIL aborts.
 
 4. THE PLAN STAGES («этапы 2-4: MeshPipeline / texture arrays / F_CUSTOM»): the plan text did not survive the context compaction and is absent from the worklog and the repo — parked honestly instead of being re-invented. Re-derive from the task threads next round.
+
+## Task 227h — the grazing-surface acne + the shadow-length breathing
+
+THE FIELD: «поверхность параллельна почти лучу света — z-fighting или акне; тень от солнца слегка растягивается и сжимается — слабые осцилляции».
+
+1. THE GRAZING ACNE (the constant-bias limit): a surface nearly parallel to the light ray steps several shadow-map texels of depth per texel of footprint — a constant bias cannot serve both it and the flat ground (the 227c calibration swing). THE FIX: the SLOPE-SCALED BIAS — the screen-space gradient of the light-space depth (dFdx/dFdy on GL, dpdx/dpdy on WGSL), hoisted OUT of the footprint branch (the derivatives are quad-computed and garbage in non-uniform control flow), scaled by u_mode.x=1.5 into the compare (b = 0.002 + 1.5·slope). u_mode.x retired from the vertex normal-offset (227d removed it anyway; the VS now projects the raw position) and is the slope factor on BOTH backends.
+2. THE LENGTH BREATHING (the rotating raster): the light-space raster grid rotates with the sun, so texel edges sweep across the boxes — a ±1-texel shadow-length oscillation is inherent to a rotating directional light. SHADOW_SIZE 1024→2048 halves the texel (32/2048 = 1.6 cm) and the amplitude with it. The probe point moved to a quarter point of the new map (shadowCenter 135→102) — the gate bands still hold. RESIDUAL: the breathing remains at ±~0.8 cm at the scene scale; the full cure (a sun-fixed or texel-snapped grid) contradicts the rotating sun and is out of scope.
+3. VERIFIED: WGSL-AUDIT OK (dpdx/dpdy compile clean — the gate's first real catch-window), GL errors=0 sink=0, PROBE-GATE OK, the crop zoom of the far-ring grazing walls reads stripe-free with shadows attached at the bases. The calibration dial: u_mode.x (1.5 now; 2.5–3 if faint stripes survive on extreme-grazing walls in the field; <1 if the shadows visibly detach).

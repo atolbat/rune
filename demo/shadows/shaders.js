@@ -48,16 +48,14 @@ layout(location=1) in vec3 normal;
 layout(location=2) in vec3 acolor;
 uniform mat4 u_mvp;
 uniform mat4 u_shadowMat;
-uniform vec4 u_mode; // x = the normal-offset scale
+uniform vec4 u_mode; // x = the slope-bias factor (the normal-offset retired)
 out vec3 v_normal;
 out vec3 v_albedo;
 out vec4 v_shadow;
 void main() {
   v_normal = normal;
   v_albedo = acolor;
-  // normal-offset: sample the shadow map from a point lifted off the surface
-  // along its normal — kills slope acne without a huge constant bias
-  v_shadow = u_shadowMat * vec4(position + normal * u_mode.x, 1.0);
+  v_shadow = u_shadowMat * vec4(position, 1.0);
   gl_Position = u_mvp * vec4(position, 1.0);
 }`,
     fragment: `#version 300 es
@@ -79,13 +77,21 @@ void main() {
   float lit = 1.0;
   // GL NDC z ∈ [-1,1] → the window depth [0,1] the shadow map stored
   float sz = s.z * 0.5 + 0.5;
+  // SLOPE-SCALED BIAS (the grazing-surface class): a surface nearly parallel
+  // to the light ray steps several map texels of depth per texel of footprint
+  // — a constant bias acnes (or z-fights) through exactly there. The screen-
+  // space gradient of the light-space depth measures that slope per pixel;
+  // u_mode.x scales it into the compare. Hoisted out of the branch: the
+  // derivatives are quad-computed, garbage in non-uniform control flow.
+  float slope = max(abs(dFdx(sz)), abs(dFdy(sz)));
+  float b = u_mode.z + u_mode.x * slope;
   if (suv.x > 0.0 && suv.x < 1.0 && suv.y > 0.0 && suv.y < 1.0 && sz < 1.0) {
     float sum = 0.0;
     for (int dy = -1; dy <= 1; dy++) {
       for (int dx = -1; dx <= 1; dx++) {
         vec2 off = vec2(float(dx), float(dy)) * u_mode.y * u_mode.w;
         float d = texture(u_shadowMap, suv + off).r;
-        sum += (sz - u_mode.z > d) ? 0.0 : 1.0;
+        sum += (sz - b > d) ? 0.0 : 1.0;
       }
     }
     lit = sum / 9.0;
@@ -125,7 +131,7 @@ fn vsMain(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @loc
   out.pos.z = (out.pos.z + out.pos.w) * 0.5;
   out.normal = normal;
   out.albedo = acolor;
-  out.shadow = u.u_shadowMat * vec4<f32>(position + normal * u.u_mode.x, 1.0);
+  out.shadow = u.u_shadowMat * vec4<f32>(position, 1.0);
   return out;
 }
 
@@ -142,6 +148,11 @@ fn fsMain(vin: VSOut) -> @location(0) vec4<f32> {
   // both backends now share the GL depth convention (the WG vertex remaps
   // clip z): window depth = (NDC z + 1) / 2, matching the stored pos.z
   let sz = s.z * 0.5 + 0.5;
+  // THE SLOPE-SCALED BIAS (the GL twin, the grazing-surface class): the
+  // gradient of the light-space depth per screen pixel, hoisted out of the
+  // branch (the derivatives are quad-computed).
+  let slope = max(abs(dpdx(sz)), abs(dpdy(sz)));
+  let b = u.u_mode.z + u.u_mode.x * slope;
   if (suv.x > 0.0 && suv.x < 1.0 && suv.y > 0.0 && suv.y < 1.0 && sz < 1.0) {
     var sum = 0.0;
     let r = u.u_mode.w;
@@ -149,7 +160,7 @@ fn fsMain(vin: VSOut) -> @location(0) vec4<f32> {
       for (var dx = -1; dx <= 1; dx = dx + 1) {
         let off = vec2<f32>(f32(dx), f32(dy)) * u.u_mode.y * r;
         let d = textureSampleLevel(u_shadowMap, u_shadowSamp, suv + off, 0.0);
-        sum = sum + select(1.0, 0.0, sz - u.u_mode.z > d.r);
+        sum = sum + select(1.0, 0.0, sz - b > d.r);
       }
     }
     lit = sum / 9.0;
