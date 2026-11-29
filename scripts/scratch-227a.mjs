@@ -81,6 +81,7 @@ async function drive(mode) {
   console.log('   DBG ' + dbg)
   const errs = log.match(/(GL:|GPU:|probe)[^|]{0,300}/g)
   if (errs) console.log('   SINK ' + errs.slice(0, 12).join(' || '))
+  const sinkErrs = (log.match(/(GL:|GPU:)[^|]{0,300}/g) ?? []).filter(e => !e.includes('present'))
   const bootErr = log.match(/boot failed[^|]*/)
   if (bootErr) console.log('   boot failed:', bootErr[0].slice(0, 700))
   const badge = await page.textContent('#backend')
@@ -91,15 +92,18 @@ async function drive(mode) {
     return d ? Array.from(d.data) : null
   })
   if (dump) writePNG(`/tmp/render/shadowmap-${mode}.png`, 128, 128, dump)
-  console.log(`=== ${mode}: badge=${badge} shot=${shot.length}B errors=${pageErrors.length} dump=${dump ? dump.length : 'none'}`)
+  console.log(`=== ${mode}: badge=${badge} shot=${shot.length}B errors=${pageErrors.length} sink=${sinkErrs.length} dump=${dump ? dump.length : 'none'}`)
   for (const e of pageErrors.slice(0, 8)) console.log('   ERR:', e.slice(0, 700))
+  for (const e of sinkErrs.slice(0, 8)) console.log('   SINKERR:', e.slice(0, 500))
   console.log('   log tail:', log.split('\n').slice(-6).join(' | ').slice(0, 600))
-  return { shotLen: shot.length, pageErrors: pageErrors.length }
+  return { shotLen: shot.length, pageErrors: pageErrors.length, sinkErrs: sinkErrs.length }
 }
 
 const wg = await drive('webgpu')
 const gl = await drive('webgl2')
-console.log(wg.shotLen > 5000 && wg.pageErrors === 0 ? 'WG OK' : 'WG FAIL')
-console.log(gl.shotLen > 5000 && gl.pageErrors === 0 ? 'GL OK' : 'GL FAIL')
+const ok = m => m.shotLen > 5000 && m.pageErrors === 0 && m.sinkErrs === 0
+console.log(ok(wg) ? 'WG OK' : 'WG FAIL')
+console.log(ok(gl) ? 'GL OK' : 'GL FAIL')
+process.exitCode = ok(wg) || ok(gl) ? 0 : 1
 await browser.close()
 server.close()

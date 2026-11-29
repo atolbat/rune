@@ -1466,6 +1466,12 @@ export function createRealGL(
         gl.activeTexture(gl.TEXTURE0 + unit)
         gl.bindTexture(gl.TEXTURE_2D, null)
         unitTextures.delete(unit)
+        // the cache must never outlive the GL state it mirrors (the declared
+        // contract) — WITHOUT this the next bindTexture of the same texture
+        // sees the stale cache entry, skips the real bind, and the unit stays
+        // null (the shadow demo's whole-footprint false shadow, frame-parity
+        // dependent)
+        unitBindCache.delete(unit)
       }
       // Task 227 — MRT: the extra attachments ride the same law.
       for (const extraTextureId of target.extraTextureIds) {
@@ -1473,6 +1479,7 @@ export function createRealGL(
           gl.activeTexture(gl.TEXTURE0 + unit)
           gl.bindTexture(gl.TEXTURE_2D, null)
           unitTextures.delete(unit)
+          unitBindCache.delete(unit)
         }
       }
     }

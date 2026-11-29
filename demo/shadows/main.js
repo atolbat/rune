@@ -9,7 +9,7 @@
 import { createWebGpuRenderer, createWebGL2Renderer } from '../../dist/rune.esm.js?v=227'
 import { createLightFrame, lightOrthoVP, createFrequencyArena, mat4LookAt, mat4Multiply, mat4Perspective } from '../../dist/rune-kit.esm.js?v=227'
 import { cube } from '../../dist/rune.esm.js?v=227'
-import { shadowDepthShadersGL, shadowDepthWGSL, meshShadersGL, meshShadersWG, composeFS_GLSL, composeWGSL } from './shaders.js?v=227'
+import { shadowDepthShadersGL, shadowDepthWGSL, meshShadersGL, meshShadersWG, composeFS_GLSL, composeFS_GLSL_SM, composeWGSL } from './shaders.js?v=227'
 
 const MODE_NAMES = { webgl2: 'WebGL2', webgpu: 'WebGPU' }
 const PARAMS = new URLSearchParams(location.search)
@@ -200,6 +200,13 @@ function wire(renderer, canvas, seq) {
     textures: { u_shadowMap: { textureId: shadowSurf.texture.textureId } },
     count: scene.vertexCount,
   })
+  try {
+    const sm = (meshCmd).samplers ?? (meshCmd).state?.samplers ?? null
+    shell.log.info(`texids: shadow=${shadowSurf.texture.textureId} hdr=${hdrSurf.texture.textureId}`)
+    shell.log.info(`mesh samplers=${JSON.stringify(sm?.map?.(s => ({ n: s.name, u: s.unit, t: s.textureId })) ?? sm)}`)
+  } catch (e) {
+    shell.log.info(`mesh samplers unreadable: ${e instanceof Error ? e.message : String(e)}`)
+  }
   const shadowCapture = shadowSurf.capture(shadowCmd)
   const meshCapture = hdrSurf.capture(meshCmd)
 

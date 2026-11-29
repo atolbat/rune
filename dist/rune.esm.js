@@ -9085,12 +9085,14 @@ function createRealGL(gl, onViewportHeal) {
         gl.activeTexture(gl.TEXTURE0 + unit);
         gl.bindTexture(gl.TEXTURE_2D, null);
         unitTextures.delete(unit);
+        unitBindCache.delete(unit);
       }
       for (const extraTextureId of target.extraTextureIds) {
         if (boundId === extraTextureId) {
           gl.activeTexture(gl.TEXTURE0 + unit);
           gl.bindTexture(gl.TEXTURE_2D, null);
           unitTextures.delete(unit);
+          unitBindCache.delete(unit);
         }
       }
     }

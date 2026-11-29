@@ -86,6 +86,8 @@ void main() {
     }
     lit = sum / 9.0;
   }
+  vec3 n = normalize(v_normal);
+  float nl = max(dot(n, normalize(u_lightDir.xyz)), 0.0);
   vec3 color = v_albedo * (u_lightCol.rgb * nl * lit + u_lightCol.a * vec3(0.9, 0.95, 1.0));
   o = vec4(color, 1.0);
 }`,
@@ -165,6 +167,21 @@ void main() {
   vec2 uv = vec2(v_uv.x, 1.0 - v_uv.y);
   vec3 hdr = texture(u_hdr, uv).rgb * u_tone.x;
   o = vec4(pow(aces(hdr), vec3(1.0 / 2.2)), 1.0);
+}`
+}
+
+export function composeFS_GLSL_SM() {
+  return `#version 300 es
+precision highp float;
+uniform sampler2D u_hdr;
+uniform sampler2D u_sm;
+uniform vec4 u_tone;
+in vec2 v_uv;
+out vec4 o;
+void main() {
+  vec2 uv = vec2(v_uv.x, 1.0 - v_uv.y);
+  float d = texture(u_sm, uv).r; // DEBUG4: the compose reads the shadow map directly
+  o = vec4(vec3(d), 1.0);
 }`
 }
 
