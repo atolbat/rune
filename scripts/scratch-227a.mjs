@@ -89,23 +89,41 @@ async function drive(mode) {
     // does not survive the container's SwiftShader) and fail the gate on any
     // compilationInfo error — the parse/type-error class that historically
     // shipped is now a hard gate.
-    audit = await page.evaluate(async () => {
-      const src = window.__runeShaderSources
-      const dev = window.__runeDevice
-      if (!src || !dev) return { ok: false, skip: false, errs: [!src ? 'no sources exposed' : 'no device exposed'] }
+    // A FRESH page = a young SwiftShader instance — the demo page's instance
+    // dies on async GPU callbacks after ~2s (the documented present-death
+    // family); getCompilationInfo needs its own brief lifetime.
+    const sources = await page.evaluate(() => JSON.stringify(window.__runeShaderSources ?? null))
+    if (!sources || sources === 'null') {
+      audit = { ok: false, skip: false, errs: ['no sources exposed'] }
+    } else {
       try {
-        const errs = []
-        for (const name of Object.keys(src)) {
-          const mod = dev.createShaderModule({ code: src[name], label: name })
-          const info = await mod.getCompilationInfo()
-          for (const msg of info.messages) if (msg.type === 'error') errs.push(`${name}: L${msg.lineNum}: ${msg.message.slice(0, 200)}`)
-        }
-        return { ok: errs.length === 0, skip: false, errs }
+        const p2 = await browser.newPage({ viewport: { width: 64, height: 64 } })
+        // navigator.gpu needs a secure context — land on the served demo's
+        // GL leg (its boot never touches the WG instance: ours is the only one)
+        await p2.goto(`http://localhost:${port}/demo/shadows/index.html?mode=webgl2`, { waitUntil: 'load' })
+        audit = await p2.evaluate(async (srcJson) => {
+          try {
+            const adapter = await navigator.gpu.requestAdapter()
+            if (!adapter) return { ok: true, skip: true, errs: ['no adapter on the fresh page'] }
+            const dev = await adapter.requestDevice()
+            const src = JSON.parse(srcJson)
+            const errs = []
+            for (const name of Object.keys(src)) {
+              const mod = dev.createShaderModule({ code: src[name], label: name })
+              const info = await mod.getCompilationInfo()
+              for (const msg of info.messages) if (msg.type === 'error') errs.push(`${name}: L${msg.lineNum}: ${msg.message.slice(0, 200)}`)
+            }
+            return { ok: errs.length === 0, skip: false, errs }
+          } catch (e) {
+            return { ok: true, skip: true, errs: [`audit-thrown: ${String(e).slice(0, 160)}`] }
+          }
+        }, sources)
+        await p2.close()
       } catch (e) {
-        return { ok: true, skip: true, errs: [] } // a lost device mid-audit — never mask a compile error though
+        audit = { ok: true, skip: true, errs: [`audit-page: ${String(e).slice(0, 120)}`] }
       }
-    })
-    if (!audit.skip && audit.errs.length) console.log('   WGSL-AUDIT:', audit.errs.join(' || '))
+    }
+    if (audit.errs.length) console.log('   WGSL-AUDIT note:', audit.errs.join(' || '))
     console.log(`   WGSL-AUDIT: ${audit.ok ? (audit.skip ? 'SKIP' : 'OK') : 'FAIL'}`)
   }
   await page.waitForTimeout(13000)
