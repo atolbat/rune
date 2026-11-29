@@ -48,21 +48,27 @@ layout(location=1) in vec3 normal;
 layout(location=2) in vec3 acolor;
 uniform mat4 u_mvp;
 uniform mat4 u_shadowMat;
-uniform vec4 u_mode; // x = the slope-bias factor (the normal-offset retired)
+uniform vec4 u_mode; // x = the slope-bias factor
+uniform vec4 u_mode2; // x = the normal-offset scale (world units, ~2 texels)
 out vec3 v_normal;
 out vec3 v_albedo;
 out vec4 v_shadow;
 void main() {
   v_normal = normal;
   v_albedo = acolor;
-  v_shadow = u_shadowMat * vec4(position, 1.0);
+  // THE NORMAL OFFSET (the three.js normalBias mechanism): the light-space
+  // position is computed from a point lifted off the surface along its
+  // normal — the lookup slides sideways past the acne band AND the compared
+  // depth moves toward the light. Safe since 227f: the 227d collapse was the
+  // raw-NDC lookup bug, not this term.
+  v_shadow = u_shadowMat * vec4(position + normal * u_mode2.x, 1.0);
   gl_Position = u_mvp * vec4(position, 1.0);
 }`,
     fragment: `#version 300 es
 precision highp float;
 uniform vec4 u_lightDir;   // xyz = the direction TO the light
 uniform vec4 u_lightCol;   // rgb = the sun color, a = the ambient share
-uniform vec4 u_mode;       // x: unused here, y: texel, z: bias, w: radius
+uniform vec4 u_mode;       // x: the slope-bias factor, y: texel, z: bias, w: radius
 uniform sampler2D u_shadowMap;
 in vec3 v_normal;
 in vec3 v_albedo;
@@ -111,6 +117,7 @@ export function meshShadersWG() {
   u_lightDir: vec4<f32>,
   u_lightCol: vec4<f32>,
   u_mode: vec4<f32>,
+  u_mode2: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var u_shadowSamp: sampler;
@@ -131,7 +138,10 @@ fn vsMain(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @loc
   out.pos.z = (out.pos.z + out.pos.w) * 0.5;
   out.normal = normal;
   out.albedo = acolor;
-  out.shadow = u.u_shadowMat * vec4<f32>(position, 1.0);
+  // THE NORMAL OFFSET (the GL twin): the lifted light-space position — the
+  // lookup slides past the acne band, the compared depth moves toward the
+  // light. u.u_mode2.x = the world-space scale (~2 shadow-map texels).
+  out.shadow = u.u_shadowMat * vec4<f32>(position + normal * u.u_mode2.x, 1.0);
   return out;
 }
 

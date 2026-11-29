@@ -1,9 +1,13 @@
 // demo/shadows (Task 227) — sun shadows over the HalfFloat chain:
 //   shadow pass — the depth encoder draws the scene into a 2048² rgba16float
-//                 surface (the shadow map; the depth test keeps the nearest).
-//                 2048 over 1024: the rotating sun sweeps the map's texel
-//                 grid across the boxes — a ±1-texel shadow-length breathing
-//                 is inherent; halving the texel halves the amplitude
+//                 surface (the shadow map; the depth test keeps the nearest)
+//                 with FRONT-FACE CULLING: only the casters' back faces fill
+//                 the map, so a receiver compares against the caster's EXIT
+//                 depth — the ground's self-shadow acne dies at the source
+//                 and the constant bias shrinks. 2048 over 1024: the rotating
+//                 sun sweeps the map's texel grid across the boxes — a
+//                 ±1-texel shadow-length breathing is inherent; halving the
+//                 texel halves the amplitude
 //   mesh pass   — forward shading with a 3×3 PCF over that map into an HDR
 //                 rgba16float surface
 //   compose     — ACES tonemap → the canvas (one canvas pass per frame)
@@ -172,6 +176,10 @@ function wire(renderer, canvas, seq) {
   // grazing surfaces), y = the shadow-map texel, z = the constant depth
   // bias, w = the PCF radius
   const modeVec = new Float32Array([1.5, 1 / SHADOW_SIZE, 0.002, 0.5])
+  // u_mode2: x = the normal-offset scale — ~2 shadow-map texels in world
+  // units, so the lift scales with the map's resolution (the Evergine rule:
+  // the bias measured in shadow-map texels)
+  const mode2Vec = new Float32Array([2.0 * (32 / SHADOW_SIZE), 0, 0, 0])
 
   const readVec = (slot, out) => {
     for (let i = 0; i < 4; i++) out[i] = freq.frame.readFloat(slot, i)
@@ -187,6 +195,10 @@ function wire(renderer, canvas, seq) {
     shader: isWG ? { wgsl: shadowDepthWGSL() } : { glsl: shadowDepthShadersGL() },
     attributes: { position: { data: scene.positions, size: 3 } },
     uniforms: { u_mvp: () => readMat(sun.shadowMat, lightMvpOut) },
+    // FRONT-FACE CULLING (the classic self-shadow cure; the MS DX-techarts
+    // caveat — the depth disparity at hard edges shrinks — is covered by the
+    // normal-offset + the slope bias doing the fine work)
+    pipeline: { raster: { cull: 'front' } },
     count: scene.vertexCount,
   })
   // the forward-shaded mesh — samples the shadow map, PCF inside
@@ -199,6 +211,7 @@ function wire(renderer, canvas, seq) {
       u_lightDir: () => readVec(sun.dir, lightDirOut),
       u_lightCol: () => readVec(sun.color, lightColOut),
       u_mode: () => modeVec,
+      u_mode2: () => mode2Vec,
     },
     textures: { u_shadowMap: { textureId: shadowSurf.texture.textureId } },
     count: scene.vertexCount,
