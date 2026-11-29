@@ -1,33 +1,42 @@
-// demo/shadows — the per-backend shader columns (Task 227).
+// demo/shadows — the per-backend shader columns (Task 227, the forward shape).
 //
-// ONE mesh shader per language, TWO modes driven by a uniform (the same
-// command records twice per frame — the rolling cursor's own case):
-//   mode 1: the shadow-depth encoding — the fragment's NDC depth into the
-//           rgba16float color attachment (the shadow map)
-//   mode 0: the G-BUFFER — albedo → attachment 0, the direct sun term
-//           (unshadowed) → attachment 1, world position → attachment 2
-// The compose pass owns the PCF (it reads the shadow map + all three MRT
-// attachments in ONE pass and tonemaps to the canvas) — the mesh command
-// declares NO textures, so no record ever samples a texture it renders
-// into (the feedback-loop law).
+//   shadowDepth: the fragment's NDC depth into the rgba16float color (the
+//                shadow map; the depth test keeps the nearest surface)
+//   mesh:        forward shading — sun diffuse × 3×3 PCF over the shadow
+//                map + ambient; albedo × light → an HDR rgba16float target
+//   compose:     ACES tonemap + gamma → the canvas
 
-const PCF_GLSL = `
-float runeShadowSample(vec3 world) {
-  if (u_sp.z < 0.001) return 1.0;
-  vec4 sc = u_shadowMat * vec4(world, 1.0);
-  vec3 s = sc.xyz / sc.w;
-  if (s.x < 0.0 || s.x > 1.0 || s.y < 0.0 || s.y > 1.0 || s.z > 1.0) return 1.0;
-  float lit = 0.0;
-  float r = u_sp.w;
-  for (int dy = -1; dy <= 1; dy++) {
-    for (int dx = -1; dx <= 1; dx++) {
-      vec2 off = vec2(float(dx), float(dy)) * u_sp.x * r;
-      float d = texture(u_shadowMap, s.xy + off).r;
-      lit += (s.z - u_sp.y > d) ? 0.0 : 1.0;
-    }
+export function shadowDepthShadersGL() {
+  return {
+    vertex: `#version 300 es
+layout(location=0) in vec3 position;
+uniform mat4 u_mvp;
+void main() { gl_Position = u_mvp * vec4(position, 1.0); }`,
+    fragment: `#version 300 es
+precision highp float;
+out vec4 o;
+void main() {
+  float d = gl_FragCoord.z;
+  o = vec4(d, d, d, 1.0);
+}`,
   }
-  return lit / 9.0;
+}
+
+export function shadowDepthWGSL() {
+  return `struct U {
+  u_mvp: mat4x4<f32>,
+}
+@group(0) @binding(0) var<uniform> u: U;
+@vertex
+fn vsMain(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
+  return u.u_mvp * vec4<f32>(position, 1.0);
+}
+@fragment
+fn fsMain(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  let d = pos.z;
+  return vec4<f32>(d, d, d, 1.0);
 }`
+}
 
 export function meshShadersGL() {
   return {
@@ -36,60 +45,67 @@ layout(location=0) in vec3 position;
 layout(location=1) in vec3 normal;
 layout(location=2) in vec3 acolor;
 uniform mat4 u_mvp;
+uniform mat4 u_shadowMat;
 out vec3 v_normal;
 out vec3 v_albedo;
-out vec3 v_world;
+out vec4 v_shadow;
 void main() {
   v_normal = normal;
   v_albedo = acolor;
-  v_world = position;
+  v_shadow = u_shadowMat * vec4(position, 1.0);
   gl_Position = u_mvp * vec4(position, 1.0);
 }`,
     fragment: `#version 300 es
 precision highp float;
 uniform vec4 u_lightDir;   // xyz = the direction TO the light
 uniform vec4 u_lightCol;   // rgb = the sun color, a = the ambient share
-uniform vec4 u_mode;       // x: 1 = the depth encoding
+uniform vec4 u_mode;       // x: unused here, y: texel, z: bias, w: radius
+uniform sampler2D u_shadowMap;
 in vec3 v_normal;
 in vec3 v_albedo;
-in vec3 v_world;
-layout(location=0) out vec4 o_albedo;
-layout(location=1) out vec4 o_sun;
-layout(location=2) out vec4 o_world;
+in vec4 v_shadow;
+out vec4 o;
 void main() {
-  if (u_mode.x > 0.5) {
-    // the shadow map: the fragment's own NDC depth (gl_FragCoord.z = what
-    // the depth attachment would store) into the rgba16float color
-    float d = gl_FragCoord.z;
-    o_albedo = vec4(d, d, d, 1.0);
-    o_sun = vec4(d, d, d, 1.0);
-    o_world = vec4(d, d, d, 1.0);
-    return;
+  vec3 s = v_shadow.xyz / v_shadow.w;
+  float lit = 1.0;
+  // GL NDC z ∈ [-1,1] → the window depth [0,1] the shadow map stored
+  float sz = s.z * 0.5 + 0.5;
+  if (s.x > 0.0 && s.x < 1.0 && s.y > 0.0 && s.y < 1.0 && sz < 1.0) {
+    float sum = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+      for (int dx = -1; dx <= 1; dx++) {
+        vec2 off = vec2(float(dx), float(dy)) * u_mode.y * u_mode.w;
+        float d = texture(u_shadowMap, s.xy + off).r;
+        sum += (sz - u_mode.z > d) ? 0.0 : 1.0;
+      }
+    }
+    lit = sum / 9.0;
   }
   vec3 n = normalize(v_normal);
   float nl = max(dot(n, normalize(u_lightDir.xyz)), 0.0);
-  o_albedo = vec4(v_albedo, 1.0);
-  o_sun = vec4(u_lightCol.rgb * nl, nl);
-  o_world = vec4(v_world, nl);
+  vec3 color = v_albedo * (u_lightCol.rgb * nl * lit + u_lightCol.a * vec3(0.9, 0.95, 1.0));
+  o = vec4(color, 1.0);
 }`,
   }
 }
 
 export function meshShadersWG() {
-  return {
-    code: `struct U {
+  return `struct U {
   u_mvp: mat4x4<f32>,
+  u_shadowMat: mat4x4<f32>,
   u_lightDir: vec4<f32>,
   u_lightCol: vec4<f32>,
   u_mode: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: U;
+@group(1) @binding(0) var u_shadowSamp: sampler;
+@group(1) @binding(1) var u_shadowMap: texture_2d<f32>;
 
 struct VSOut {
   @builtin(position) pos: vec4<f32>,
   @location(0) normal: vec3<f32>,
   @location(1) albedo: vec3<f32>,
-  @location(2) world: vec3<f32>,
+  @location(2) shadow: vec4<f32>,
 }
 @vertex
 fn vsMain(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) acolor: vec3<f32>) -> VSOut {
@@ -97,96 +113,64 @@ fn vsMain(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @loc
   out.pos = u.u_mvp * vec4<f32>(position, 1.0);
   out.normal = normal;
   out.albedo = acolor;
-  out.world = position;
+  out.shadow = u.u_shadowMat * vec4<f32>(position, 1.0);
   return out;
 }
 
-struct FSOut {
-  @location(0) albedo: vec4<f32>,
-  @location(1) sun: vec4<f32>,
-  @location(2) world: vec4<f32>,
-}
 @fragment
-fn fsMain(vin: VSOut) -> FSOut {
-  if (u.u_mode.x > 0.5) {
-    let d = vin.pos.z;
-    return FSOut(vec4<f32>(d, d, d, 1.0), vec4<f32>(d, d, d, 1.0), vec4<f32>(d, d, d, 1.0));
+fn fsMain(vin: VSOut) -> @location(0) vec4<f32> {
+  let s = vin.shadow.xyz / vin.shadow.w;
+  var lit = 1.0;
+  if (s.x > 0.0 && s.x < 1.0 && s.y > 0.0 && s.y < 1.0 && s.z < 1.0) {
+    var sum = 0.0;
+    let r = u.u_mode.w;
+    for (var dy = -1; dy <= 1; dy = dy + 1) {
+      for (var dx = -1; dx <= 1; dx = dx + 1) {
+        let off = vec2<f32>(f32(dx), f32(dy)) * u.u_mode.y * r;
+        let d = textureSampleLevel(u_shadowMap, u_shadowSamp, s.xy + off, 0.0);
+        sum = sum + select(1.0, 0.0, s.z - u.u_mode.z > d);
+      }
+    }
+    lit = sum / 9.0;
   }
   let n = normalize(vin.normal);
   let nl = max(dot(n, normalize(u.u_lightDir.xyz)), 0.0);
-  return FSOut(vec4<f32>(vin.albedo, 1.0), vec4<f32>(u.u_lightCol.rgb * nl, nl), vec4<f32>(vin.world, nl));
-}`,
-  }
+  let color = vin.albedo * (u.u_lightCol.rgb * nl * lit + u.u_lightCol.a * vec3<f32>(0.9, 0.95, 1.0));
+  return vec4<f32>(color, 1.0);
+}`
 }
 
 export function composeFS_GLSL() {
   return `#version 300 es
 precision highp float;
-uniform sampler2D u_albedo;
-uniform sampler2D u_sun;
-uniform sampler2D u_world;
-uniform sampler2D u_shadowMap;
-uniform mat4 u_shadowMat;
-uniform vec4 u_sp;      // x: texel, y: bias, z: strength, w: radius
-uniform vec4 u_amb;     // x: the ambient share
-uniform vec4 u_tone;    // x: exposure
+uniform sampler2D u_hdr;
+uniform vec4 u_tone;
 in vec2 v_uv;
 out vec4 o;
-${PCF_GLSL}
 vec3 aces(vec3 x) {
   return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
 }
 void main() {
-  vec3 albedo = texture(u_albedo, v_uv).rgb;
-  vec3 sun = texture(u_sun, v_uv).rgb;
-  vec3 world = texture(u_world, v_uv).rgb;
-  float shadow = runeShadowSample(world);
-  vec3 hdr = albedo * (sun * shadow + u_amb.x * vec3(0.9, 0.95, 1.0)) * u_tone.x;
+  // the pass quad's uv is top-left-origin (the WG texture convention); the
+  // GL canvas is bottom-up — flip Y so the GL leg reads the FBO upright
+  vec2 uv = vec2(v_uv.x, 1.0 - v_uv.y);
+  vec3 hdr = texture(u_hdr, uv).rgb * u_tone.x;
   o = vec4(pow(aces(hdr), vec3(1.0 / 2.2)), 1.0);
 }`
 }
 
 export function composeWGSL() {
-  return `@group(1) @binding(0) var u_samp: sampler;
-@group(1) @binding(1) var u_albedo: texture_2d<f32>;
-@group(1) @binding(2) var u_sun: texture_2d<f32>;
-@group(1) @binding(3) var u_world: texture_2d<f32>;
-@group(1) @binding(4) var u_shadowMap: texture_2d<f32>;
+  return `@group(1) @binding(0) var u_hdrSamp: sampler;
+@group(1) @binding(1) var u_hdr: texture_2d<f32>;
 struct U {
-  u_shadowMat: mat4x4<f32>,
-  u_sp: vec4<f32>,
-  u_amb: vec4<f32>,
   u_tone: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: U;
-struct FSOut {
-  @location(0) color: vec4<f32>,
-}
-fn runeShadowSample(world: vec3<f32>) -> f32 {
-  if (u.u_sp.z < 0.001) { return 1.0; }
-  let sc = u.u_shadowMat * vec4<f32>(world, 1.0);
-  let s = sc.xyz / sc.w;
-  if (s.x < 0.0 || s.x > 1.0 || s.y < 0.0 || s.y > 1.0 || s.z > 1.0) { return 1.0; }
-  var lit = 0.0;
-  let r = u.u_sp.w;
-  for (var dy = -1; dy <= 1; dy = dy + 1) {
-    for (var dx = -1; dx <= 1; dx = dx + 1) {
-      let off = vec2<f32>(f32(dx), f32(dy)) * u.u_sp.x * r;
-      let d = textureSampleLevel(u_shadowMap, u_samp, s.xy + off, 0.0);
-      lit = lit + select(1.0, 0.0, s.z - u.u_sp.y > d);
-    }
-  }
-  return lit / 9.0;
-}
 @fragment
-fn fsMain(@location(0) uv: vec2<f32>) -> FSOut {
-  let albedo = textureSampleLevel(u_albedo, u_samp, uv, 0.0).rgb;
-  let sun = textureSampleLevel(u_sun, u_samp, uv, 0.0).rgb;
-  let world = textureSampleLevel(u_world, u_samp, uv, 0.0).rgb;
-  let shadow = runeShadowSample(world);
-  let hdr = albedo * (sun * shadow + u.u_amb.x * vec3<f32>(0.9, 0.95, 1.0)) * u.u_tone.x;
+fn fsMain(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+  let hdr = textureSampleLevel(u_hdr, u_hdrSamp, uv, 0.0).rgb * u.u_tone.x;
   let x = clamp(hdr, vec3<f32>(0.0), vec3<f32>(1.0e5));
   let aces = clamp((x * (2.51 * x + vec3<f32>(0.03))) / (x * (2.43 * x + vec3<f32>(0.59)) + vec3<f32>(0.14)), vec3<f32>(0.0), vec3<f32>(1.0));
-  return FSOut(pow(aces, vec3<f32>(1.0 / 2.2)));
+  return pow(aces, vec3<f32>(1.0 / 2.2));
 }`
 }

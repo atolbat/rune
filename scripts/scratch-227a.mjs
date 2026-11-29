@@ -43,7 +43,7 @@ page.on('requestfailed', r => console.log('  [reqfail]', r.url().slice(-80), r.f
 
 async function drive(mode) {
   errors.length = 0
-  await page.goto(`http://localhost:${port}/demo/shadows/index.html?mode=${mode}&v=227`, { waitUntil: 'load' })
+  await page.goto(`http://localhost:${port}/demo/shadows/index.html?mode=${mode}&v=227${process.env.SPLIT === '1' ? '&split=1' : ''}`, { waitUntil: 'load' })
   try {
     await page.waitForSelector('#backend', { timeout: 10000 })
   } catch {
@@ -52,6 +52,10 @@ async function drive(mode) {
   }
   await page.waitForTimeout(2500)
   const log = await page.evaluate(() => document.querySelector('#log-list')?.textContent ?? '')
+  const dbg = await page.evaluate(() => JSON.stringify(window.__runeDebug ?? null))
+  console.log('   DBG ' + dbg)
+  const errs = log.match(/(GL:|GPU:|probe)[^|]{0,300}/g)
+  if (errs) console.log('   SINK ' + errs.slice(0, 12).join(' || '))
   const bootErr = log.match(/boot failed[^|]*/)
   if (bootErr) console.log('   boot failed:', bootErr[0].slice(0, 700))
   const badge = await page.textContent('#backend')

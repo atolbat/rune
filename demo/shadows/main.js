@@ -1,34 +1,28 @@
-// demo/shadows (Task 227) — the shadow + HDR + MRT round in one scene:
-//   shadow pass   — the mesh command records the DEPTH ENCODING into a
-//                   rgba16float surface (the shadow map; the HalfFloat
-//                   surface format is the HDR chain's own currency)
-//   HDR MRT pass  — the SAME command records the shading into a 2-target
-//                   surface: albedo → attachment 0, lit factor →
-//                   attachment 1 (both rgba16float)
-//   compose pass  — one fullscreen pass reads BOTH attachments + tonemaps
-//                   to the canvas (the WG one-pass law rides: exactly one
-//                   canvas pass per submit)
-// The mesh command records TWICE per frame with DIFFERENT uniforms — the
-// rolling cursor (per-draw uniform slots, the renderer's drawRing) keeps
-// the two records' arena slots apart; before Task 227 the second record
-// overwrote the first before the executor consumed it (the shadow pass
-// would have drawn the camera's VP — the classic multi-record conflict).
+// demo/shadows (Task 227) — sun shadows over the HalfFloat chain:
+//   shadow pass — the depth encoder draws the scene into a 1024² rgba16float
+//                 surface (the shadow map; the depth test keeps the nearest)
+//   mesh pass   — forward shading with a 3×3 PCF over that map into an HDR
+//                 rgba16float surface
+//   compose     — ACES tonemap → the canvas (one canvas pass per frame)
+// The HalfFloat surface format (SurfaceOptions.format) is the HDR chain's
+// own currency; the pixel-ladder sample counts clamp honestly (WG {1,4}).
 import { createWebGpuRenderer, createWebGL2Renderer } from '../../dist/rune.esm.js?v=227'
 import { createLightFrame, lightOrthoVP, createFrequencyArena, mat4LookAt, mat4Multiply, mat4Perspective } from '../../dist/rune-kit.esm.js?v=227'
-import { meshShadersGL, meshShadersWG, composeFS_GLSL, composeWGSL } from './shaders.js?v=227'
+import { cube } from '../../dist/rune.esm.js?v=227'
+import { shadowDepthShadersGL, shadowDepthWGSL, meshShadersGL, meshShadersWG, composeFS_GLSL, composeWGSL } from './shaders.js?v=227'
 
 const MODE_NAMES = { webgl2: 'WebGL2', webgpu: 'WebGPU' }
 const PARAMS = new URLSearchParams(location.search)
 const SHADOW_SIZE = 1024
 const HDR_SIZE = 900
-const EXPOSURE = 1.15
-const BOX_COUNT = Math.max(1, Math.min(64, Number(PARAMS.get('boxes')) || 30))
+const EXPOSURE = 0.9
+const BOX_COUNT = Math.max(1, Math.min(48, Number(PARAMS.get('boxes')) || 24))
 
 const democtl = { pause() {}, resume() {} }
 const shell = window.RuneDemoShell.mount({
-  title: 'rune — shadows, HDR, MRT',
-  desc: 'Sun shadows (PCF over a HalfFloat shadow map) + an HDR MRT chain + the rolling cursor.',
-  hint: 'DRAG — orbit · wheel — zoom. The mesh command records twice per frame (shadow + HDR) — per-draw uniform slots keep the records apart.',
+  title: 'rune — shadows · HDR',
+  desc: 'Sun shadows (PCF over a HalfFloat shadow map) + an ACES HDR chain, both backends.',
+  hint: 'DRAG — orbit · wheel — zoom.',
   defaults: { mode: PARAMS.get('mode') === 'webgl2' ? 'webgl2' : 'webgpu' },
   onPause() { democtl.pause() },
   onResume() { democtl.resume() },
@@ -41,8 +35,8 @@ const shell = window.RuneDemoShell.mount({
 let active = null
 let bootSeq = 0
 let yaw = 0.7
-let pitch = 0.55
-let radius = 16
+let pitch = 0.5
+let radius = 15
 let dragging = false
 let lastX = 0
 let lastY = 0
@@ -77,71 +71,37 @@ async function boot(mode) {
   }
   if (seq !== bootSeq) { active.stop(); return }
   shell.setBadge(MODE_NAMES[mode] ?? mode, mode === 'webgpu' ? 'gpu' : 'gl')
-  shell.log.info(`the pixel chain: ${SHADOW_SIZE}² rgba16float shadow map → ${HDR_SIZE}² rgba16float MRT (albedo + lit) → ACES compose → canvas`)
-  shell.log.info('the mesh command records twice per frame — the rolling cursor (drawRing 4) owns one arena slot per record')
   shell.markReady()
 }
 
-// ── the geometry: one merged soup (ground + boxes) — one draw, one command ──
+// ── the geometry: prims cube() (the library's own windings) merged into one soup ──
 
 function buildScene() {
+  const c = cube(0.5) // 1×1×1, 36 verts, correct outward windings + normals
   const positions = []
   const normals = []
   const colors = []
-  // the ground: two triangles at y=0
-  const g = 20
-  const ground = [
-    [-g, 0, -g], [-g, 0, g], [g, 0, g],
-    [-g, 0, -g], [g, 0, g], [g, 0, -g],
-  ]
-  for (const p of ground) {
-    positions.push(...p)
-    normals.push(0, 1, 0)
-    colors.push(0.55, 0.52, 0.5)
+  // the ground: a thin wide slab (the cube's shape scaled), top face +Y
+  const emitScaled = (cx, cy, cz, sx, sy, sz, r, g, b) => {
+    for (let i = 0; i < c.vertexCount; i++) {
+      positions.push(c.positions[i * 3] * sx + cx, c.positions[i * 3 + 1] * sy + cy, c.positions[i * 3 + 2] * sz + cz)
+      normals.push(c.normals[i * 3], c.normals[i * 3 + 1], c.normals[i * 3 + 2])
+      colors.push(r, g, b)
+    }
   }
-  // the boxes: rings of varying heights
+  emitScaled(0, -0.05, 0, 40, 0.1, 40, 0.55, 0.52, 0.5)
   let seed = 42
   const rand = () => {
     seed = (seed * 1664525 + 1013904223) % 4294967296
     return seed / 4294967296
   }
-  const emitBox = (cx, cz, sx, sy, sz, r, gg, b) => {
-    const faces = [
-      // +x, -x, +y, -y, +z, -z — each a quad (two triangles), outward normals
-      { n: [1, 0, 0], u: [0, 0, -sz], v: [0, sy, 0], o: [sx, 0, 0] },
-      { n: [-1, 0, 0], u: [0, 0, sz], v: [0, sy, 0], o: [-sx, 0, 0] },
-      { n: [0, 1, 0], u: [sx, 0, 0], v: [0, 0, sz], o: [0, sy, 0] },
-      { n: [0, -1, 0], u: [sx, 0, 0], v: [0, 0, -sz], o: [0, 0, 0] },
-      { n: [0, 0, 1], u: [sx, 0, 0], v: [0, sy, 0], o: [0, 0, sz] },
-      { n: [0, 0, -1], u: [-sx, 0, 0], v: [0, sy, 0], o: [0, 0, -sz] },
-    ]
-    const base = [cx, 0, cz]
-    for (const f of faces) {
-      const o = [base[0] + f.o[0], base[1] + f.o[1], base[2] + f.o[2]]
-      const quad = [
-        o,
-        [o[0] + f.u[0], o[1] + f.u[1], o[2] + f.u[2]],
-        [o[0] + f.u[0] + f.v[0], o[1] + f.u[1] + f.v[1], o[2] + f.u[2] + f.v[2]],
-        o,
-        [o[0] + f.u[0] + f.v[0], o[1] + f.u[1] + f.v[1], o[2] + f.u[2] + f.v[2]],
-        [o[0] + f.v[0], o[1] + f.v[1], o[2] + f.v[2]],
-      ]
-      for (const p of quad) {
-        positions.push(...p)
-        normals.push(...f.n)
-        colors.push(r, gg, b)
-      }
-    }
-  }
   for (let i = 0; i < BOX_COUNT; i++) {
     const ring = 1 + (i % 3)
     const ang = (i / BOX_COUNT) * Math.PI * 2 + rand() * 0.4
-    const dist = 3 + ring * 3.2 + rand() * 1.5
-    const cx = Math.cos(ang) * dist
-    const cz = Math.sin(ang) * dist
-    const h = 0.8 + rand() * 2.6
+    const dist = 2.5 + ring * 2.8 + rand() * 1.4
+    const h = 0.8 + rand() * 2.2
     const warm = 0.35 + rand() * 0.45
-    emitBox(cx, cz, 0.55 + rand() * 0.5, h, 0.55 + rand() * 0.5, warm, 0.42 + rand() * 0.25, 0.4 + rand() * 0.3)
+    emitScaled(Math.cos(ang) * dist, h / 2, Math.sin(ang) * dist, 0.7 + rand() * 0.5, h, 0.7 + rand() * 0.5, warm, 0.42 + rand() * 0.25, 0.4 + rand() * 0.3)
   }
   return {
     positions: new Float32Array(positions),
@@ -151,14 +111,13 @@ function buildScene() {
   }
 }
 
-// ── the per-backend boots (one syntax, two renderers) ─────────────────────
-
 async function bootWebGPU(canvas, seq) {
   const renderer = await createWebGpuRenderer({
     canvas,
     clear: { color: [0.06, 0.07, 0.1, 1], depth: 1 },
     observeResize: false,
     drawRing: 4,
+    onGpuError: (message) => { shell.log.error(`GPU: ${message}`) },
   })
   return wire(renderer, canvas, seq)
 }
@@ -169,17 +128,15 @@ function bootWebGL2(canvas, seq) {
     clear: { color: [0.06, 0.07, 0.1, 1], depth: 1 },
     observeResize: false,
     drawRing: 4,
+    onGlError: (message) => { shell.log.error(`GL: ${message}`) },
   })
   return wire(renderer, canvas, seq)
 }
 
 function wire(renderer, canvas, seq) {
   const scene = buildScene()
+  const isWG = renderer.gpu !== undefined && renderer.gpu !== null
 
-  // Task 227 — the surfaces: the HalfFloat shadow map + the HalfFloat MRT
-  // (albedo + lit). The shadow surface's clear = 1.0 (outside the light
-  // frustum = fully lit); the depth attachment rides the shadow record's
-  // own depth test (the NEAREST fragment to the light wins the encoding).
   const shadowSurf = renderer.surface({
     width: SHADOW_SIZE,
     height: SHADOW_SIZE,
@@ -192,74 +149,64 @@ function wire(renderer, canvas, seq) {
     height: HDR_SIZE,
     depth: true,
     format: 'rgba16float',
-    colors: ['rgba16float', 'rgba16float'],
     color: [0, 0, 0, 1],
   })
-  shell.log.info(`surfaces: shadow rgba16float ${SHADOW_SIZE}² (samples ${shadowSurf.samples ?? 1}) · HDR MRT rgba16float×3 ${HDR_SIZE}² (samples ${hdrSurf.samples ?? 1})`)
+  shell.log.info(`surfaces: shadow rgba16float ${SHADOW_SIZE}² · HDR rgba16float ${HDR_SIZE}² → ACES → canvas`)
 
-  // THE LIGHTFRAME ABI (the kit brick): the light's frame-zone slots over
-  // a real FrequencyArena — the writers land in the arena, the uniform
-  // resolvers read the SAME slots back (one upload per frame, no matter
-  // how many draws read the light).
+  // THE LIGHTFRAME ABI over the shared FrequencyArena — the writers land in
+  // the frame zone, the uniform resolvers read the same slots back.
   const freq = createFrequencyArena()
   const sun = createLightFrame(freq, 'sun')
-  sun.setColor(1.05, 0.95, 0.8, 0.35)
-  sun.setParams(1 / SHADOW_SIZE, 0.0022, 1, 1)
+  sun.setColor(1.0, 0.92, 0.75, 0.3)
+  sun.setParams(1 / SHADOW_SIZE, 0.006, 1, 1.2)
   const lightDirOut = new Float32Array(4)
   const lightColOut = new Float32Array(4)
   const lightMvpOut = new Float32Array(16)
   const lightVP = new Float32Array(16)
-  const modeVec = new Float32Array([0, 1 / SHADOW_SIZE, 0.0022, 1])
 
   const attrs = { position: { data: scene.positions, size: 3 }, normal: { data: scene.normals, size: 3 }, acolor: { data: scene.colors, size: 3 } }
-  const isWG = renderer.gpu !== undefined && renderer.gpu !== null
-  const meshCmd = isWG
-    ? renderer.command({
-        shader: { wgsl: meshShadersWG().code },
-        attributes: attrs,
-        uniforms: {
-          u_mvp: p => p.mvp,
-          u_shadowMat: () => readMat(freq.frame, sun.shadowMat, lightMvpOut),
-          u_lightDir: () => readVec(freq.frame, sun.dir, lightDirOut),
-          u_lightCol: () => readVec(freq.frame, sun.color, lightColOut),
-          u_mode: () => modeVec,
-        },
-        count: scene.vertexCount,
-      })
-    : renderer.command({
-        shader: { glsl: meshShadersGL() },
-        attributes: attrs,
-        uniforms: {
-          u_mvp: p => p.mvp,
-          u_shadowMat: () => readMat(freq.frame, sun.shadowMat, lightMvpOut),
-          u_lightDir: () => readVec(freq.frame, sun.dir, lightDirOut),
-          u_lightCol: () => readVec(freq.frame, sun.color, lightColOut),
-          u_mode: () => modeVec,
-        },
-        count: scene.vertexCount,
-      })
+  const modeVec = new Float32Array([0, 1 / SHADOW_SIZE, 0.006, 1.2])
 
-  // the capture wrappers — the same command recorded under two targets
-  const shadowCapture = shadowSurf.capture(meshCmd)
-  const hdrCapture = hdrSurf.capture(meshCmd)
+  const readVec = (slot, out) => {
+    for (let i = 0; i < 4; i++) out[i] = freq.frame.readFloat(slot, i)
+    return out
+  }
+  const readMat = (slot, out) => {
+    for (let i = 0; i < 16; i++) out[i] = freq.frame.readFloat(slot, i)
+    return out
+  }
 
-  // the compose pass: ALL THREE MRT attachments + the shadow map in ONE
-  // pass (the Task-227 multi-input lift) — the PCF lives here (the mesh
-  // command declares no textures: no record samples a texture it renders
-  // into, the feedback-loop law) — ACES → the canvas (one canvas pass).
-  const albedoTex = { textureId: hdrSurf.textures[0].textureId }
-  const sunTex = { textureId: hdrSurf.textures[1].textureId }
-  const worldTex = { textureId: hdrSurf.textures[2].textureId }
-  const shadowTex = { textureId: shadowSurf.texture.textureId }
+  // the shadow depth encoder — one command, one record per frame
+  const shadowCmd = renderer.command({
+    shader: isWG ? { wgsl: shadowDepthWGSL() } : { glsl: shadowDepthShadersGL() },
+    attributes: { position: { data: scene.positions, size: 3 } },
+    uniforms: { u_mvp: () => readMat(sun.shadowMat, lightMvpOut) },
+    count: scene.vertexCount,
+  })
+  // the forward-shaded mesh — samples the shadow map, PCF inside
+  const meshCmd = renderer.command({
+    shader: isWG ? { wgsl: meshShadersWG() } : { glsl: meshShadersGL() },
+    attributes: attrs,
+    uniforms: {
+      u_mvp: p => p.mvp,
+      u_shadowMat: () => readMat(sun.shadowMat, lightMvpOut),
+      u_lightDir: () => readVec(sun.dir, lightDirOut),
+      u_lightCol: () => readVec(sun.color, lightColOut),
+      u_mode: () => modeVec,
+    },
+    textures: { u_shadowMap: { textureId: shadowSurf.texture.textureId } },
+    count: scene.vertexCount,
+  })
+  const shadowCapture = shadowSurf.capture(shadowCmd)
+  const meshCapture = hdrSurf.capture(meshCmd)
+
   const toneVec = new Float32Array([EXPOSURE, 0, 0, 0])
-  const ambVec = new Float32Array([0.35, 0, 0, 0])
-  const spVec = new Float32Array([1 / SHADOW_SIZE, 0.0022, 1, 1])
   const composeCmd = renderer.pass(isWG ? composeWGSL() : composeFS_GLSL(), {
-    inputs: { u_albedo: albedoTex, u_sun: sunTex, u_world: worldTex, u_shadowMap: shadowTex },
-    uniforms: { u_tone: () => toneVec, u_amb: () => ambVec, u_sp: () => spVec, u_shadowMat: () => lightMvpOut },
+    clear: true,
+    inputs: { u_hdr: { textureId: hdrSurf.texture.textureId } },
+    uniforms: { u_tone: () => toneVec },
   })
 
-  // ── the camera ──
   const view = new Float32Array(16)
   const proj = new Float32Array(16)
   const vp = new Float32Array(16)
@@ -267,36 +214,53 @@ function wire(renderer, canvas, seq) {
 
   renderer.frame((ctx, record) => {
     time += ctx.dt
-    // the sun slowly orbits; the shadow frustum follows it — the writes
-    // ride the LightFrame ABI (arena slots + value-compare)
-    const la = time * 0.22
-    const dx = Math.cos(la) * 0.62
-    const dy = 0.95
-    const dz = Math.sin(la) * 0.62
+    // the sun arcs high enough for long readable shadows
+    const la = time * 0.18
+    const dx = Math.cos(la) * 0.75
+    const dy = 1.0
+    const dz = Math.sin(la) * 0.75
     sun.setDir(dx, dy, dz)
-    lightOrthoVP(lightVP, -dx, -dy, -dz, 0, 0.8, 0, 8, 0.5, 40)
+    lightOrthoVP(lightVP, -dx, -dy, -dz, 0, 1, 0, 10, 0.5, 45)
     sun.setShadowMat(lightVP)
+    modeVec[1] = 1 / SHADOW_SIZE
 
-    // the camera orbit
     const cy = Math.cos(pitch)
     const sy = Math.sin(pitch)
-    const eye = [Math.cos(yaw) * radius * cy, 2.2 + radius * sy, Math.sin(yaw) * radius * cy]
+    const eye = [Math.cos(yaw) * radius * cy, 1.8 + radius * sy, Math.sin(yaw) * radius * cy]
     mat4LookAt(view, eye[0], eye[1], eye[2], 0, 1.0, 0, 0, 1, 0)
     mat4Perspective(proj, Math.PI / 4, ctx.aspect, 0.1, 100)
     mat4Multiply(vp, proj, view)
 
-    // THE THREE RECORDS — the mesh command's two records ride the rolling
-    // cursor's ring slots (before Task 227 the second record's uniforms
-    // overwrote the first's before the executor consumed them)
-    modeVec[0] = 1
-    record(shadowCapture, { mvp: lightVP })
-    modeVec[0] = 0
-    record(hdrCapture, { mvp: vp })
+    record(shadowCapture)
+    record(meshCapture, { mvp: vp })
     record(composeCmd)
   })
 
   const handle = renderer.start()
   attachPointer(canvas)
+
+  // the pixel probe (diagnostics): what landed where after a real frame
+  setTimeout(() => {
+    void (async () => {
+      try {
+        const sh = await shadowSurf.read()
+        const hd = await hdrSurf.read()
+        const at = (d, x, y) => {
+          const i = (y * d.width + x) * 4
+          return [d.data[i], d.data[i + 1], d.data[i + 2]]
+        }
+        const p = {
+          shadowCenter: at(sh, 512, 512),
+          shadowCorner: at(sh, 60, 60),
+          hdrCenter: at(hd, 450, 450),
+        }
+        window.__runeProbe = p
+        shell.log.info(`probe ${JSON.stringify(p)}`)
+      } catch (e) {
+        shell.log.error(`probe failed: ${e instanceof Error ? e.message : String(e)}`)
+      }
+    })()
+  }, 1400)
 
   function stop() {
     handle.cancel()
@@ -309,22 +273,6 @@ function wire(renderer, canvas, seq) {
   return { stop }
 }
 
-/** The ABI readers: the uniform resolvers read the light's arena slots
- *  (the byte-API readFloat — the same bytes the writers landed). */
-function readVec(arena, slot, out) {
-  out[0] = arena.readFloat(slot, 0)
-  out[1] = arena.readFloat(slot, 1)
-  out[2] = arena.readFloat(slot, 2)
-  out[3] = arena.readFloat(slot, 3)
-  return out
-}
-function readMat(arena, slot, out) {
-  for (let i = 0; i < 16; i++) out[i] = arena.readFloat(slot, i)
-  return out
-}
-
-// ── the pointer: drag orbits, wheel zooms ─────────────────────────────────
-
 function attachPointer(canvas) {
   canvas.style.touchAction = 'none'
   const down = e => {
@@ -336,7 +284,7 @@ function attachPointer(canvas) {
   const move = e => {
     if (!dragging) return
     yaw -= (e.clientX - lastX) * 0.006
-    pitch = Math.min(1.35, Math.max(0.08, pitch + (e.clientY - lastY) * 0.005))
+    pitch = Math.min(1.35, Math.max(0.1, pitch + (e.clientY - lastY) * 0.005))
     lastX = e.clientX
     lastY = e.clientY
   }
