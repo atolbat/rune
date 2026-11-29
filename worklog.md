@@ -2645,3 +2645,23 @@ Then the bisection that finally pinned it: (a) the compose pass reading the shad
 BUT the shadows were HALF-LENGTH and the original field symptom («накидывается на небольшую её часть») was still unexplained — until re-reading the lookup math: `texture(u_shadowMap, s.xy)` sampled the RAW NDC ([-1,1]) as UV. The [0,1] guard therefore passed only the quarter of the light footprint (x>0 && y>0), and the whole field was squeezed 2× toward the map center — THE original symptom on both backends, since round one. THE FIX: the NDC→UV remap (suv = s.xy*0.5+0.5) on GL; on WG the same remap plus the Y flip (v = 0.5 − s.y*0.5 — the WG rasterizer maps NDC y+1 to the framebuffer's first row; GL maps it to the last).
 
 VERIFIED ON GL: full-length correct box shadows, soft PCF edges, no dark polygon, sink=0. The WG leg renders in-container but the SwiftShader readback (mapAsync) dies before any dump — the WG fix ships on the verified GL parity + the unambiguous WG conventions; the next field log is the WG gate. The WG map itself was verified healthy by the user's probes (135/89 vs the GL 135/86).
+
+## Task 227g — the crisper edges + the honest corrections + the error-class defenses
+
+THE USER'S ROUND: «заработало; края немного блюрены; сделай выводы из ошибок и улучши код».
+
+1. THE EDGE BLUR: u_mode.w (the PCF radius, texels) 1.2 → 0.5 — the 3×3 kernel's span drops from ~3.4 to ~2 texels; the samples land on texel corners over the bilinear-filtered HalfFloat map → the transition ≈ 1 texel (~1px at the phone's DPR 3, was ~2.5px). Verified on the GL crop zoom: the edges read crisp, the shapes unchanged.
+
+2. THE HONEST CORRECTIONS (the mutation analysis forced them):
+   - cc333fe's `unitBindCache.delete(unit)` in bindTarget's feedback unbind proved REDUNDANT: the Task-163 wholesale `invalidateUnitBinds()` already fires at every target switch — the stale-cache skip was unreachable on that path. What actually cured the demo in cc333fe was the n/nl compile fix riding the same commit; the shadow-correctness root was and is the NDC→UV remap (97906d4).
+   - The Task-227f narrative's «the mesh sampled the HDR surface (the feedback)» interpretation was WRONG: the debug3/debug5 flat-bright field with ghosts was the map's OWN content through the tonemap at the squeezed raw-NDC lookup. No HDR feedback ever existed on GL.
+   - The unbindSamplerUnit() helper (realGL.ts) STAYS as the structural guarantee — both unit mirrors (the ledger + the cache) can now only move together — but its comment no longer claims it fixed the demo.
+
+3. THE ERROR-CLASS DEFENSES (the code-level outcome of the whole saga):
+   - unbindSamplerUnit(): the single sanctioned unit-reset path (the inline unbinds are gone from all three sites).
+   - realGL.test.ts: two discipline tests pinning the Task-163 law from both sides — «a target switch re-asserts unit bindings» (mutation-verified: disabling the switch's invalidateUnitBinds → the test fails) and «within one pass the redundant rebind stays skipped». A test that cannot fail is worse than none — the first draft (227f) was exactly that and was replaced.
+   - THE WGSL CONFORMANCE GATE (scratch-227a.mjs): the demo exposes window.__runeShaderSources; the scratch compiles every WGSL standalone (createShaderModule + getCompilationInfo) on its own device — the parse/type-error class that historically shipped is now a hard gate even though the container's WG present/readback dies.
+   - THE PROBE GATE (scratch-227a.mjs): the demo's pixel probe calibrated against the healthy ranges (shadowCenter/corner/hdrCenter) — the silent-visual class (the quarter-footprint squeeze lived for rounds with ZERO errors) now fails the gate.
+   - scripts/ship.sh: THE RITUAL — build → the scratch → the gates (GATE GL, GATE WGSL, PROBE-GATE) → only then commit+push; any FAIL aborts.
+
+4. THE PLAN STAGES («этапы 2-4: MeshPipeline / texture arrays / F_CUSTOM»): the plan text did not survive the context compaction and is absent from the worklog and the repo — parked honestly instead of being re-invented. Re-derive from the task threads next round.

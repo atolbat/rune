@@ -168,7 +168,7 @@ function wire(renderer, canvas, seq) {
   // u_mode: x = the normal-offset scale (≈1.5 shadow-map texels in world
   // units), y = the shadow-map texel, z = the constant depth bias, w = the
   // PCF radius
-  const modeVec = new Float32Array([0, 1 / SHADOW_SIZE, 0.0025, 1.2])
+  const modeVec = new Float32Array([0, 1 / SHADOW_SIZE, 0.0025, 0.5])
 
   const readVec = (slot, out) => {
     for (let i = 0; i < 4; i++) out[i] = freq.frame.readFloat(slot, i)
@@ -216,6 +216,12 @@ function wire(renderer, canvas, seq) {
     inputs: { u_hdr: { textureId: hdrSurf.texture.textureId } },
     uniforms: { u_tone: () => toneVec },
   })
+  if (isWG) {
+    // The WGSL conformance gate's input (scripts/scratch-227a.mjs compiles
+    // these standalone — the container's WG device compiles shaders even
+    // where present/readback dies).
+    window.__runeShaderSources = { shadow: shadowDepthWGSL(), mesh: meshShadersWG(), compose: composeWGSL() }
+  }
 
   const view = new Float32Array(16)
   const proj = new Float32Array(16)

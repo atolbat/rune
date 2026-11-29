@@ -44,7 +44,9 @@ function mockGL(): CallLog {
     UNPACK_COLORSPACE_CONVERSION_WEBGL: 37443,
     UNPACK_ALIGNMENT: 3317,
     createTexture: () => ({ id: ++texture }),
-    bindTexture: () => {},
+    TEXTURE0: 33984,
+    activeTexture: (_unit: number) => calls.push('activeTexture'),
+    bindTexture: (_target: number, texture: { id: number } | null) => calls.push(`bindTexture(${texture === null ? 'null' : texture.id})`),
     texImage2D: () => {},
     texParameteri: () => {},
     texSubImage2D: (target: number, level: number, x: number, y: number, w: number, h: number, format: number, type: number, bytes: Uint8Array) =>
@@ -108,6 +110,38 @@ describe('realGL: clear is masked by depthMask (demo-10 regression)', () => {
     const clearAt = calls.findIndex(call => call.startsWith('clear('))
     expect(maskAt).toBeGreaterThanOrEqual(0)
     expect(clearAt).toBeGreaterThan(maskAt)
+  })
+
+  // REGRESSION GUARDS (Task 227g — the Task-163 unit-bind discipline). The
+  // history: the shadows demo's «тени накидываются на небольшую часть сцены»
+  // was cured by the shader fixes (the compile + the NDC→UV remap), NOT by
+  // the cache-delete — the wholesale clear at every pass boundary already
+  // dominated. But the discipline is load-bearing from BOTH sides; these
+  // tests pin it so a refactor cannot silently drop either half.
+  test('a target switch re-asserts unit bindings: the pre-switch bind re-binds for real', () => {
+    const { calls, gl } = mockGL()
+    const facade = createRealGL(gl)
+    const a = facade.createTexture(8, 8)
+    const b = facade.createTexture(8, 8)
+    const ta = facade.createTarget(a, 8, 8, true, [0, 0, 0, 1])
+    const tb = facade.createTarget(b, 8, 8, true, [0, 0, 0, 1])
+    calls.length = 0 // the creations bind their own textures (the upload family) — count only the facade binds
+    facade.bindTarget(ta, false)
+    facade.bindTexture(a, 0)
+    facade.bindTarget(tb, false) // the switch: the unit-bind cache must die
+    facade.bindTexture(a, 0) // MUST re-bind for real (the switch may have changed the units)
+    const binds = calls.filter(call => call.startsWith('bindTexture('))
+    expect(binds.length).toBe(2)
+  })
+  test('within one pass the redundant rebind stays skipped (the cache lives)', () => {
+    const { calls, gl } = mockGL()
+    const facade = createRealGL(gl)
+    const a = facade.createTexture(8, 8)
+    calls.length = 0 // the creation bind is not a facade.bindTexture
+    facade.bindTexture(a, 0)
+    facade.bindTexture(a, 0) // no switch between: the skip saves the 4 GL calls
+    const binds = calls.filter(call => call.startsWith('bindTexture('))
+    expect(binds.length).toBe(1)
   })
 
   test('clear() without depth does not touch the mask (a color clear is not masked)', () => {

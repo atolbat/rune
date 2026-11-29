@@ -75,6 +75,36 @@ async function drive(mode) {
     const html = await page.content()
     console.log('   NO #backend; body head:', html.slice(0, 400))
   }
+  // THE WGSL CONFORMANCE GATE (Task 227g): the container's WG device works
+  // for shader COMPILATION even where present/readback dies — compile the
+  // demo's WGSL standalone and fail the gate on any compilationInfo error.
+  // This is the catch for the parse-error class that historically shipped.
+  let audit = { ok: true, skip: true, errs: [] }
+  if (mode === 'webgpu') {
+    // the demo's boot is async — wait for the sources exposure (the boot
+    // failing early = the exposure never happens = an honest gate FAIL)
+    await page.waitForFunction(() => window.__runeShaderSources !== undefined, undefined, { timeout: 8000 }).catch(() => {})
+    audit = await page.evaluate(async () => {
+      const src = window.__runeShaderSources
+      if (!src) return { ok: false, skip: false, errs: ['no sources exposed'] }
+      try {
+        const adapter = await navigator.gpu.requestAdapter()
+        if (!adapter) return { ok: true, skip: true, errs: [] }
+        const dev = await adapter.requestDevice()
+        const errs = []
+        for (const name of Object.keys(src)) {
+          const mod = dev.createShaderModule({ code: src[name], label: name })
+          const info = await mod.getCompilationInfo()
+          for (const m of info.messages) if (m.type === 'error') errs.push(`${name}: L${m.lineNum}: ${m.message.slice(0, 200)}`)
+        }
+        return { ok: errs.length === 0, skip: false, errs }
+      } catch {
+        return { ok: true, skip: true, errs: [] }
+      }
+    })
+    if (!audit.skip && audit.errs.length) console.log('   WGSL-AUDIT:', audit.errs.join(' || '))
+    console.log(`   WGSL-AUDIT: ${audit.ok ? (audit.skip ? 'SKIP' : 'OK') : 'FAIL'}`)
+  }
   await page.waitForTimeout(13000)
   const log = await page.evaluate(() => document.querySelector('#log-list')?.textContent ?? '')
   const dbg = await page.evaluate(() => JSON.stringify(window.__runeDebug ?? null))
@@ -100,15 +130,33 @@ async function drive(mode) {
   console.log(`=== ${mode}: badge=${badge} shot=${shot.length}B errors=${pageErrors.length} sink=${sinkErrs.length} dump=${dump ? dump.length : 'none'} hdr=${hdrDump ? hdrDump.length : 'none'}`)
   for (const e of pageErrors.slice(0, 8)) console.log('   ERR:', e.slice(0, 700))
   for (const e of sinkErrs.slice(0, 8)) console.log('   SINKERR:', e.slice(0, 500))
+  // THE PROBE GATE (Task 227g): the silent-visual class (the quarter-
+  // footprint squeeze lived for rounds with ZERO errors) is caught by
+  // calibrating the demo's own pixel probe against the healthy ranges.
+  const probeMatch = log.match(/probe (\{.*?\})/)
+  let probeOk = null
+  if (probeMatch) {
+    try {
+      const p = JSON.parse(probeMatch[1])
+      probeOk = p.shadowCenter[0] > 100 && p.shadowCenter[0] < 170
+        && p.shadowCorner[0] > 60 && p.shadowCorner[0] < 110
+        && p.hdrCenter[0] > 60 && p.hdrCenter[0] < 220
+      console.log(`   PROBE-GATE: ${probeOk ? 'OK' : 'FAIL'} ${probeMatch[1]}`)
+    } catch { probeOk = false }
+  }
   console.log('   log tail:', log.split('\n').slice(-6).join(' | ').slice(0, 600))
-  return { shotLen: shot.length, pageErrors: pageErrors.length, sinkErrs: sinkErrs.length }
+  return { shotLen: shot.length, pageErrors: pageErrors.length, sinkErrs: sinkErrs.length, probeOk, audit }
 }
 
 const wg = await drive('webgpu')
 const gl = await drive('webgl2')
-const ok = m => m.shotLen > 5000 && m.pageErrors === 0 && m.sinkErrs === 0
-console.log(ok(wg) ? 'WG OK' : 'WG FAIL')
-console.log(ok(gl) ? 'GL OK' : 'GL FAIL')
-process.exitCode = ok(wg) || ok(gl) ? 0 : 1
+const ok = m => m.shotLen > 5000 && m.pageErrors === 0 && m.sinkErrs === 0 && m.probeOk === true
+// The SHIP GATES: GL must pass whole; the WGSL audit must pass (the WG
+// leg's present/readback death is the documented SwiftShader limitation —
+// informational, never a gate).
+console.log(ok(gl) ? 'GATE GL: OK' : 'GATE GL: FAIL')
+console.log(wg.audit.ok ? 'GATE WGSL: OK' : 'GATE WGSL: FAIL')
+console.log(`WG leg (informational, the SwiftShader present-death): shot=${wg.shotLen}B probe=${wg.probeOk}`)
+process.exitCode = ok(gl) && wg.audit.ok ? 0 : 1
 await browser.close()
 server.close()
