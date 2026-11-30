@@ -139,7 +139,7 @@ void main() {
     vec2 suv = (s.xy + 1.0) * 0.5;
     float sz = s.z * 0.5 + 0.5;
     float slope = max(abs(dFdx(sz)), abs(dFdy(sz)));
-    float b = min(u_mode.z + u_mode.x * slope, 0.0035);
+    float b = min(u_mode.z + u_mode.x * slope, 0.0012);
     if (s.x > -1.0 && s.x < 1.0 && s.y > -1.0 && s.y < 1.0 && sz < 1.0) {
       lit = vogelLit(suv, sz, b, 2.0, rot);
       casc = float(idx);
@@ -156,7 +156,7 @@ void main() {
       vec2 m = texture(u_shadowMap, suv).rg;
       float d = sz - u_mode.z;
       float variance = max(m.g - m.r * m.r, u_tech.z);
-      lit = (d > m.r) ? clamp(variance / (variance + d * d), 0.0, 1.0) : 1.0;
+      lit = (d > m.r) ? pow(clamp(variance / (variance + d * d), 0.0, 1.0), 2.0) : 1.0;
     }
   } else {
     vec3 s = v_shadow.xyz / v_shadow.w;
@@ -165,7 +165,7 @@ void main() {
     // THE SLOPE-SCALED BIAS hoisted out of the branch (the quad-computed
     // derivatives are garbage in non-uniform control flow)
     float slope = max(abs(dFdx(sz)), abs(dFdy(sz)));
-    float b = min(u_mode.z + u_mode.x * slope, 0.0035);
+    float b = min(u_mode.z + u_mode.x * slope, 0.0012);
     if (suv.x > 0.0 && suv.x < 1.0 && suv.y > 0.0 && suv.y < 1.0 && sz < 1.0) {
       if (techId == 1) {
         // THE PCSS PATH (L8): the blocker search over a 4-texel disk → the
@@ -294,7 +294,7 @@ fn fsMain(vin: VSOut) -> @location(0) vec4<f32> {
     let suv = vec2<f32>((s.x + 1.0) * 0.5, (1.0 - s.y) * 0.5);
     let sz = s.z * 0.5 + 0.5;
     let slope = max(abs(dpdx(sz)), abs(dpdy(sz)));
-    let b = min(u.u_mode.z + u.u_mode.x * slope, 0.0035);
+    let b = min(u.u_mode.z + u.u_mode.x * slope, 0.0012);
     if (s.x > -1.0 && s.x < 1.0 && s.y > -1.0 && s.y < 1.0 && sz < 1.0) {
       lit = vogelLit(suv, sz, b, 2.0, rot);
       casc = f32(idx);
@@ -308,14 +308,14 @@ fn fsMain(vin: VSOut) -> @location(0) vec4<f32> {
       let m = textureSampleLevel(u_shadowMap, u_shadowSamp, suv, 0.0).rg;
       let d = sz - u.u_mode.z;
       let variance = max(m.g - m.r * m.r, u.u_tech.z);
-      lit = select(1.0, clamp(variance / (variance + d * d), 0.0, 1.0), d > m.r);
+      lit = select(1.0, pow(clamp(variance / (variance + d * d), 0.0, 1.0), 2.0), d > m.r);
     }
   } else {
     let s = vin.shadow.xyz / vin.shadow.w;
     let suv = vec2<f32>(s.x * 0.5 + 0.5, 0.5 - s.y * 0.5);
     let sz = s.z * 0.5 + 0.5;
     let slope = max(abs(dpdx(sz)), abs(dpdy(sz)));
-    let b = min(u.u_mode.z + u.u_mode.x * slope, 0.0035);
+    let b = min(u.u_mode.z + u.u_mode.x * slope, 0.0012);
     if (suv.x > 0.0 && suv.x < 1.0 && suv.y > 0.0 && suv.y < 1.0 && sz < 1.0) {
       if (techId == 1) {
         // THE PCSS PATH (the GL twin)

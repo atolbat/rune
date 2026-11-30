@@ -182,10 +182,35 @@ console.log(`WG leg (informational, the SwiftShader present-death): shot=${wg.sh
 // both backends — the harness gates (zero errors, non-blank shot, no boot
 // failure) stay strict; the probe bands are informational here (the CSM
 // atlas re-lays the map out, the fixed probe pixels change meaning)
+// THE STORM REPRO (227m): the field's rapid clicks raced the boots — the
+// old renderer's frame callback read the LIVE module TECH and entered the
+// new tech's branch with null surfaces → record(null) storms. Reproduce the
+// exact interaction on WG: a burst of clicks across the techs (the vsm/taa
+// toggles the field hammered), then assert: zero frame errors, every click
+// produced its boot (the chain order), no dark-quad probe.
+if (process.env.CLICKS === '1') {
+  await page.goto(`http://localhost:${port}/demo/shadows/index.html?mode=webgpu`, { waitUntil: 'load' })
+  await page.waitForSelector('#tech-bar button', { timeout: 10000 })
+  const seq = ['vsm', 'taa', 'csm', 'taa', 'pcss', 'q', 'q', 'vsm']
+  for (const tech of seq) {
+    await page.click(`#tech-bar button[data-tech="${tech}"]`).catch(() => {})
+    await page.waitForTimeout(150)
+  }
+  await page.waitForTimeout(15000)
+  const logTxt = await page.evaluate(() => document.querySelector('#log-list')?.textContent ?? '')
+  const stormCount = (logTxt.match(/frame error/g) ?? []).length
+  const boots = [...logTxt.matchAll(/Booting: [^·]*· tech=([a-z+]+)/g)].map(x => x[1])
+  const probes = [...logTxt.matchAll(/probe (\{.*?\})/g)].map(x => { try { return JSON.parse(x[1]) } catch { return null } }).filter(Boolean)
+  const darkQuad = probes.some(p => p.hdrCenter[0] < 60)
+  const clicksOk = stormCount === 0 && boots.length === seq.length + 1 && !darkQuad // +1 = the initial boot
+  console.log(`GATE CLICKS: ${clicksOk ? 'OK' : 'FAIL'} (storm errors=${stormCount}, boots=[${boots.join(',')}], darkQuad=${darkQuad})`)
+  if (!clicksOk) process.exitCode = 1
+}
+
 const TECHS = (process.env.TECHS ?? '').split(',').map(x => x.trim()).filter(Boolean)
 let techsOk = true
 for (const t of TECHS) {
-  const extra = t === 'taa' ? '&taa=1' : (t === 'csmdebug' ? '&tech=csm&debug=cascade' : (t === 'high' ? '&q=high' : `&tech=${t}`))
+  const extra = t === 'taa' ? '&taa=1' : (t === 'csmdebug' ? '&tech=csm&debug=cascade' : (t === 'high' ? '&q=high' : (t === 'low' ? '&q=low' : `&tech=${t}`)))
   const wgt = await drive('webgpu', extra)
   const glt = await drive('webgl2', extra)
   const okT = m => m.shotLen > 5000 && m.pageErrors === 0 && m.sinkErrs === 0

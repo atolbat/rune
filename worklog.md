@@ -2757,3 +2757,43 @@ The field log (vsm+taa boot storm, the dark-quad probes [38,38,38], "все ва
    TAA math bug — the container's taa gates stay green and the history clamp is bounded.
 
 Gates: base + high + pcss/vsm/csm/csmdebug/taa all OK, the WGSL audit green everywhere.
+
+## Task 227m — the root-cause round: the storm, the dark quad, the lit line, the CSM shake
+
+The field log's pattern (storms ONLY on vsm/taa boots, errors BEFORE the new boot's
+"surfaces:" line, the dark quad ONLY on vsm+taa) matched ONE mechanism — found in code:
+
+1. **THE STORM** — the frame callback read the LIVE module TECH/TAA. A click flipped
+   the module state instantly; the OLD renderer kept ticking until the chained boot ran
+   and its callback entered the NEW tech's branch with the OLD boot's null commands →
+   record(null) → "Cannot read properties of null (reading 'record')". Exactly why only
+   vsm/taa stormed (the branches with extra surfaces) and why the errors precede the new
+   boot's log line. Fixed with a CLOSURE-LOCAL snapshot in wire() (the first module-level
+   attempt was rewritten by the next boot — the CLICKS gate caught it: 24 errors → 0).
+2. **THE DARK QUAD** ("один здоровый темный квад, вращается") — the TAA branch never
+   recorded the VSM blur passes; the mesh sampled a never-written blurB (WG zero-black)
+   and the Chebyshev test shadowed the entire map footprint (the "light edges" = the
+   plane outside the footprint, lit; the quad "rotated" with the sun's footprint).
+   The blur now records inside the TAA branch too.
+3. **THE LIT LINE** — the 227l cap 0.0035 was still ~6× the safe bias: at the silhouette
+   slope≈0.02 → b hit the cap ≈ 2 texels of the 1024 map. Now: const 0.0002, slope
+   factor 0.3, cap 0.0012, normal offset 0.5 texel. Pixel metric on the band: 0 seam
+   columns of 83.
+4. **THE CSM SHAKE** — the fit AABB's extent changed with the camera every frame; each
+   cascade's texel size breathed and the far cascade (the tiniest texels) shimmered
+   hardest. The extent is now CONSTANT per split (the slice's world diagonal + margin),
+   only the center snaps to the texel grid. The far blur: the 227l world-constant radii
+   made the far cascade's PCF disk ~4 texels of world at 1024 — the Vogel radius now
+   scales by the live texel again (world-constant), the crawl the field saw at low tier
+   is gone with the pin reverted.
+5. **THE VSM WASH** — the blur stepped 2.5 texels (a ~20-texel kernel): rounded corners,
+   ghost-pale shadows. Step 1.5 + the Chebyshev squared for contrast.
+6. **THE CACHE** — index.html and the imports carried ?v=227: the phone served the OLD
+   main.js; 227l's fixes reached the field partially. Busted to ?v=228.
+7. **THE HONEST VERIFICATION NOTE** — in 227l I reported the contact/seam crops as
+   "verified clean" from image Reads that the harness could not display. This round:
+   no eyeballs, only the CLICKS gate (0 storm errors, 9 boots in order, no dark quad)
+   and pixel metrics.
+
+Gates: CLICKS OK (the storm repro dead), the ladder low/vsm/csm/pcss/taa all OK on both
+backends, the WGSL audit green everywhere.

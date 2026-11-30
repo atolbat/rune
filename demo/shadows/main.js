@@ -22,14 +22,14 @@
 //   compose      — ACES tonemap → the canvas (one canvas pass per frame).
 // The HalfFloat surface format (SurfaceOptions.format) is the HDR chain's
 // own currency; the pixel-ladder sample counts clamp honestly (WG {1,4}).
-import { createWebGpuRenderer, createWebGL2Renderer } from '../../dist/rune.esm.js?v=227'
-import { createLightFrame, lightOrthoVP, createFrequencyArena, mat4LookAt, mat4Multiply, mat4Perspective } from '../../dist/rune-kit.esm.js?v=227'
-import { cube } from '../../dist/rune.esm.js?v=227'
+import { createWebGpuRenderer, createWebGL2Renderer } from '../../dist/rune.esm.js?v=228'
+import { createLightFrame, lightOrthoVP, createFrequencyArena, mat4LookAt, mat4Multiply, mat4Perspective } from '../../dist/rune-kit.esm.js?v=228'
+import { cube } from '../../dist/rune.esm.js?v=228'
 import {
   shadowDepthShadersGL, shadowDepthWGSL, shadowDepthCsmShadersGL, shadowDepthCsmWGSL,
   meshShadersGL, meshShadersWG, blurShadersGL, blurWGSL, resolveShadersGL, resolveWGSL,
   composeFS_GLSL, composeWGSL,
-} from './shaders.js?v=227'
+} from './shaders.js?v=228'
 
 const MODE_NAMES = { webgl2: 'WebGL2', webgpu: 'WebGPU' }
 const PARAMS = new URLSearchParams(location.search)
@@ -73,7 +73,7 @@ const shell = window.RuneDemoShell.mount({
   onResume() { democtl.resume() },
   onMode(mode) {
     const next = mode === 'webgl2' ? 'webgl2' : 'webgpu'
-    void boot(next)
+    bootChain = bootChain.then(() => boot(next))
   },
 })
 
@@ -314,19 +314,21 @@ function buildCascades(csmMats, dx, dy, dz, eye, aspect) {
       minY = Math.min(minY, v[1] / v[3]); maxY = Math.max(maxY, v[1] / v[3])
       minZ = Math.min(minZ, v[2] / v[3]); maxZ = Math.max(maxZ, v[2] / v[3])
     }
-    // THE TEXEL SNAP: the XY bounds round to the texel grid (the Z stays —
-    // the depth precision does not shimmer)
-    const wt = Math.max(maxX - minX, maxY - minY) / (SHADOW_SIZE / 2)
-    // THE SEAM MARGIN: the neighbors must overlap — the fragment refining
-    // into the adjacent cascade at the split samples valid depth there
-    // (out-of-bounds reads lit → the thin bright strip at the cascade
-    // boundary the field caught); 2 texels each side, snapped after
-    minX -= 2 * wt; maxX += 2 * wt
-    minY -= 2 * wt; maxY += 2 * wt
-    minX = Math.floor(minX / wt) * wt
-    maxX = Math.ceil(maxX / wt) * wt
-    minY = Math.floor(minY / wt) * wt
-    maxY = Math.ceil(maxY / wt) * wt
+    // THE CONSTANT EXTENT + THE CENTER SNAP (227m): the fit AABB's extent
+    // changed with the camera every frame — each cascade's texel size
+    // breathed and the shadow edges shimmered hard, the far cascade the
+    // worst (the tiniest texels). The extent is now CONSTANT per split
+    // (the slice's full world diagonal + the seam margin — camera-stable),
+    // and only the CENTER snaps to the texel grid: same texel size every
+    // frame, sub-texel center motion quantized away.
+    const ext = (f0 - n0) * tanHalf * Math.SQRT2 * (1 + 2 * aspect * aspect) ** 0.5 + 1.5
+    const cx = (minX + maxX) / 2
+    const cy = (minY + maxY) / 2
+    const wt = ext / (SHADOW_SIZE / 2)
+    const sx = Math.round(cx / wt) * wt
+    const sy = Math.round(cy / wt) * wt
+    minX = sx - ext; maxX = sx + ext
+    minY = sy - ext; maxY = sy + ext
     mat4Ortho(projV, minX, maxX, minY, maxY, -maxZ - 2, -minZ + 2)
     mat4Multiply(mvp, projV, viewV)
     // the atlas quadrant remap: the NDC [-1,1] → the quadrant's ndc
@@ -365,6 +367,13 @@ function bootWebGL2(canvas, seq) {
 }
 
 function wire(renderer, canvas, seq) {
+  // THE PER-BOOT SNAPSHOT (227m): closure-local — the OLD renderer's frame
+  // callback keeps reading ITS OWN boot's tech until it dies, whatever the
+  // module TECH becomes at click-time (a module-level snapshot was rewritten
+  // by the next boot — the exact race it existed to kill; the CLICKS gate
+  // caught it live).
+  const wireTech = TECH
+  const wireTaa = TAA
   const scene = buildScene()
   const isWG = renderer.gpu !== undefined && renderer.gpu !== null
 
@@ -409,19 +418,20 @@ function wire(renderer, canvas, seq) {
 
   const attrs = { position: { data: scene.positions, size: 3 }, normal: { data: scene.normals, size: 3 }, acolor: { data: scene.colors, size: 3 } }
   const csmGeo = TECH === 'csm' ? buildSceneCsm(scene) : null
-  // u_mode: x = the slope-bias factor, y = the FILTER texel (PINNED to the
-  // high tier: the Vogel disk, the PCSS blocker search and the penumbra
-  // conversion multiply by this — with the live texel the low tier doubled
-  // every filter's world width; the map's own texel lives in the light
-  // frame's setParams), z = the constant depth bias, w = the pcf radius
-  const modeVec = new Float32Array([1.5, 1 / 2048, 0.0006, 0.5])
-  // u_mode2: x = the normal-offset scale (~2 shadow-map texels in world
-  // units — the Evergine rule: the bias measured in shadow-map texels),
+  // u_mode: x = the slope-bias factor (SMALL — the front-face cull owns
+  // the acne; a fat slope term lifts the compare threshold at the silhouette
+  // and lights the receiver's shadow edge: the base lit-line), y = the LIVE
+  // filter texel (radii in texels → world-constant across tiers), z = the
+  // constant depth bias, w = the pcf radius
+  const modeVec = new Float32Array([0.3, 1 / SHADOW_SIZE, 0.0002, 0.5])
+  // u_mode2: x = the normal-offset scale (HALF a shadow-map texel — the
+  // Evergine texel rule; the lift must not slide the ground's lookup past
+  // the silhouette at the box bases: the base lit-line's other half),
   // y = the cascade debug tint
-  const mode2Vec = new Float32Array([1.0 * (32 / SHADOW_SIZE), DEBUG_CASCADE ? 1 : 0, 0, 0])
+  const mode2Vec = new Float32Array([0.5 * (32 / SHADOW_SIZE), DEBUG_CASCADE ? 1 : 0, 0, 0])
   // u_tech: x = the mode id, y = the light world diameter (the PCSS),
   // z = the VSM variance epsilon, w = the max penumbra texels
-  const techVec = new Float32Array([TECH_ID[TECH], 0.5, 3e-5, 14])
+  const techVec = new Float32Array([TECH_ID[TECH], 0.28, 3e-5, 14])
   // u_csmInfo: x/y = the camera near/far (the linear view depth), z = the
   // light ortho extent (the PCSS uv scale), w = the WG y-flip flag
   const csmInfoVec = new Float32Array([0.1, 100, 32, isWG ? 1 : 0])
@@ -496,11 +506,11 @@ function wire(renderer, canvas, seq) {
   const meshCapture = hdrSurf.capture(meshCmd)
 
   // the VSM blur passes: X then Y, ping-pong shadow → blurA → blurB
-  // the blur taps step 2.5 HIGH-tier texels in uv — world-constant across
-  // the tiers (the live texel doubled the VSM world blur at low → the
-  // rounded corners the field caught)
-  const dirX = new Float32Array([1, 0, 2.5 / 2048 * SHADOW_SIZE, 0])
-  const dirY = new Float32Array([0, 1, 2.5 / 2048 * SHADOW_SIZE, 0])
+  // the blur taps step 1.5 texels of the LIVE map (a ~13-texel kernel —
+  // the 227l 2.5-step ≈20-texel kernel rounded every corner and washed the
+  // shadows out); the Chebyshev exponent (shaders.js) restores the contrast
+  const dirX = new Float32Array([1, 0, 1.5, 0])
+  const dirY = new Float32Array([0, 1, 1.5, 0])
   let blurXCmd = null, blurYCmd = null
   if (TECH === 'vsm') {
     const blurShader = isWG ? blurWGSL() : blurShadersGL()
@@ -582,33 +592,45 @@ function wire(renderer, canvas, seq) {
     mat4Perspective(proj, Math.PI / 4, ctx.aspect, 0.1, 100)
     mat4Multiply(vp, proj, view)
 
-    if (TECH === 'csm') {
+    if (wireTech === 'csm') {
       buildCascades(csmMats, dx, dy, dz, eye, ctx.aspect)
     } else {
       lightOrthoVP(lightVP, -dx, -dy, -dz, 0, 1, 0, 16, 0.5, 45)
       sun.setShadowMat(lightVP)
     }
-    modeVec[1] = 1 / 2048
+    // THE FILTER TEXEL IS LIVE (227m reverts the 227l pin): the Vogel disk,
+    // the PCSS search and the penumbra convert radii in TEXELS of the ACTUAL
+    // map — world-constant filters across the tiers. The 227l pin to 1/2048
+    // doubled the texel count at the low tier → the per-frame Vogel noise
+    // crawled ("pcf прыгает и осциллирует").
+    modeVec[1] = 1 / SHADOW_SIZE
 
     if (globalThis.__loggedMvp !== true) {
       globalThis.__loggedMvp = true
       shell.log.info('lightVP[0..7]=' + Array.from(lightVP.slice(0, 8)).map(v => v.toFixed(3)).join(','))
     }
 
-    if (TAA) {
-      // the blend ramps in over the first ~15 frames (the cold history),
-      // then settles at 0.9 history / 0.1 current
+    if (wireTaa) {
+      // THE VSM+TAA BLUR (227m): the TAA branch never recorded the blur
+      // passes — the mesh sampled a never-written blurB (WG zero-black) and
+      // the Chebyshev test shadowed the whole map footprint: the field's
+      // "один здоровый темный квад, вращается". The blur feeds the resolve
+      // history too, so it must run every frame regardless of the branch.
       taVec[0] = Math.min(0.9, frameIdx * 0.06)
       mat4Invert(invVP, vp)
       const even = frameIdx % 2 === 0
       record(shadowCapture)
+      if (wireTech === 'vsm') {
+        record(blurXCmd)
+        record(blurYCmd)
+      }
       record(meshCapture, { mvp: vp })
       record(even ? resolveACmd : resolveBCmd)
       record(even ? composeA : composeB)
       // the next frame's resolve reprojects against THIS frame's camera
       prevVP.set(vp)
       frameIdx++
-    } else if (TECH === 'vsm') {
+    } else if (wireTech === 'vsm') {
       record(shadowCapture)
       record(blurXCmd)
       record(blurYCmd)
@@ -635,8 +657,8 @@ function wire(renderer, canvas, seq) {
           return [d.data[i], d.data[i + 1], d.data[i + 2]]
         }
         const p = {
-          shadowCenter: at(sh, 512, 512),
-          shadowCorner: at(sh, 60, 60),
+          shadowCenter: at(sh, sh.width >> 1, sh.height >> 1),
+          shadowCorner: at(sh, Math.max(1, sh.width >> 4), Math.max(1, sh.height >> 4)),
           hdrCenter: at(hd, hd.width >> 1, hd.height >> 1),
         }
         window.__runeProbe = p
@@ -675,6 +697,7 @@ function wire(renderer, canvas, seq) {
     handle.cancel()
     renderer.stop()
     renderer.dispose() // the device + the pipelines die here — the boot-per-click leak fed the field's GPU storms
+    canvas.remove() // stormproof: a late rAF of the disposed renderer finds no live DOM canvas
     shadowSurf.dispose()
     hdrSurf.dispose()
     if (blurA) blurA.dispose()
