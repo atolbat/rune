@@ -22,14 +22,14 @@
 //   compose      — ACES tonemap → the canvas (one canvas pass per frame).
 // The HalfFloat surface format (SurfaceOptions.format) is the HDR chain's
 // own currency; the pixel-ladder sample counts clamp honestly (WG {1,4}).
-import { createWebGpuRenderer, createWebGL2Renderer } from '../../dist/rune.esm.js?v=230'
-import { createLightFrame, lightOrthoVP, createFrequencyArena, mat4LookAt, mat4Multiply, mat4Perspective } from '../../dist/rune-kit.esm.js?v=230'
-import { cube } from '../../dist/rune.esm.js?v=230'
+import { createWebGpuRenderer, createWebGL2Renderer } from '../../dist/rune.esm.js?v=231'
+import { createLightFrame, lightOrthoVP, createFrequencyArena, mat4LookAt, mat4Multiply, mat4Perspective } from '../../dist/rune-kit.esm.js?v=231'
+import { cube } from '../../dist/rune.esm.js?v=231'
 import {
   shadowDepthShadersGL, shadowDepthWGSL, shadowDepthCsmShadersGL, shadowDepthCsmWGSL,
   meshShadersGL, meshShadersWG, blurShadersGL, blurWGSL, resolveShadersGL, resolveWGSL,
   composeFS_GLSL, composeWGSL,
-} from './shaders.js?v=230'
+} from './shaders.js?v=231'
 
 const MODE_NAMES = { webgl2: 'WebGL2', webgpu: 'WebGPU' }
 const PARAMS = new URLSearchParams(location.search)
@@ -585,16 +585,24 @@ function wire(renderer, canvas, seq) {
   const proj = new Float32Array(16)
   const vp = new Float32Array(16)
   let time = 0
+  let shadowTick = 0
 
   renderer.frame((ctx, record) => {
     time += ctx.dt
     // the sun arcs high enough for long readable shadows
-    const la = time * 0.06 // the slow arc: the sun's rotation re-rasterizes every light-space texel grid each frame — 0.18 rad/s crawled
-    const dx = Math.cos(la) * 0.8
-    const dy = 0.85
-    const dz = Math.sin(la) * 0.8
-    sun.setDir(dx, dy, dz)
-    // the camera first: the CSM fit needs the eye + the aspect
+    // THE SHADOW THROTTLE (227p): the light state (the sun arc, the light
+    // VP, the cascades) and the shadow-map render are frozen 3 frames out
+    // of 4 — the sun at 0.06 rad/s steps 0.004 rad per refresh (invisible),
+    // the light-space grid re-rasterizes 4x less often: the crawl and the
+    // phone's frame budget both drop. The camera part stays per-frame.
+    const shadowFresh = shadowTick % 4 === 0
+    if (shadowFresh) {
+      const la = time * 0.06 // the slow arc (0.18 rad/s crawled; see 227n)
+      const dx = Math.cos(la) * 0.8
+      const dy = 0.85
+      const dz = Math.sin(la) * 0.8
+      sun.setDir(dx, dy, dz)
+      // the camera first: the CSM fit needs the eye + the aspect
     const cy = Math.cos(pitch)
     const sy = Math.sin(pitch)
     const eye = [Math.cos(yaw) * radius * cy, 1.8 + radius * sy, Math.sin(yaw) * radius * cy]
@@ -602,11 +610,12 @@ function wire(renderer, canvas, seq) {
     mat4Perspective(proj, Math.PI / 4, ctx.aspect, 0.1, 100)
     mat4Multiply(vp, proj, view)
 
-    if (wireTech === 'csm') {
-      buildCascades(csmMats, dx, dy, dz, eye, ctx.aspect)
-    } else {
-      lightOrthoVP(lightVP, -dx, -dy, -dz, 0, 1, 0, 16, 0.5, 45)
-      sun.setShadowMat(lightVP)
+      if (wireTech === 'csm') {
+        buildCascades(csmMats, dx, dy, dz, eye, ctx.aspect)
+      } else {
+        lightOrthoVP(lightVP, -dx, -dy, -dz, 0, 1, 0, 16, 0.5, 45)
+        sun.setShadowMat(lightVP)
+      }
     }
     // THE FILTER TEXEL IS PER-TECHNIQUE (227n): the plain maps span the
     // whole atlas — texel 1/SHADOW_SIZE; the CSM suv spans ONE QUADRANT —
@@ -628,10 +637,12 @@ function wire(renderer, canvas, seq) {
       taVec[0] = Math.min(0.9, frameIdx * 0.06)
       mat4Invert(invVP, vp)
       const even = frameIdx % 2 === 0
-      record(shadowCapture)
-      if (wireTech === 'vsm') {
-        record(blurXCmd)
-        record(blurYCmd)
+      if (shadowFresh) {
+        record(shadowCapture)
+        if (wireTech === 'vsm') {
+          record(blurXCmd)
+          record(blurYCmd)
+        }
       }
       record(meshCapture, { mvp: vp })
       record(even ? resolveACmd : resolveBCmd)
@@ -640,16 +651,21 @@ function wire(renderer, canvas, seq) {
       prevVP.set(vp)
       frameIdx++
     } else if (wireTech === 'vsm') {
-      record(shadowCapture)
-      record(blurXCmd)
-      record(blurYCmd)
+      if (shadowFresh) {
+        record(shadowCapture)
+        record(blurXCmd)
+        record(blurYCmd)
+      }
       record(meshCapture, { mvp: vp })
       record(composeCmd)
     } else {
-      record(shadowCapture)
+      if (shadowFresh) {
+        record(shadowCapture)
+      }
       record(meshCapture, { mvp: vp })
       record(composeCmd)
     }
+    shadowTick++
   })
 
   const handle = renderer.start()

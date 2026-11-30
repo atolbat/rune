@@ -2843,3 +2843,23 @@ backends, the WGSL audit green everywhere.
 5. The field log's first-boot [0,0,0] probe + zero lightVP = a background
    tab (rAF frozen, nothing rendered) — not a code bug; it recovered on the
    first interaction. Cache bust v=230.
+
+## Task 227p — the bias cap (the line's true source), the shadow throttle
+
+1. **THE PLAIN-MAP BIAS CAP 0.0012 → 0.0004 (GL + WG)**: the plain ortho
+   hugs the whole scene (~60 world of light-depth) — the old cap was a ~7 cm
+   WORLD bias that carved a ~10 cm lit root off every shadow (the base line
+   the field kept seeing) and, at the back — where the shadows are 30-60 cm
+   — half the shadow ("почти не видны сзади", "экстраблюр"). Acne is
+   impossible on the plain maps now (the ground reads clear, wall receivers
+   read the opposite wall — deeper by the box's width); the cap only covers
+   the 16-bit quantization. This is why three.js shows no line: its shadow
+   camera hugs the frustum (a tiny depth span) + normalBias.
+2. **THE SHADOW-PASS THROTTLE**: the light state (the sun arc, the light VP,
+   the cascades) and the shadow+blur render freeze 3 frames out of 4 — the
+   sun at 0.06 rad/s steps 0.004 rad per refresh (invisible), the
+   light-space grid re-rasterizes 4x less often: the crawl ("все дрожат")
+   and the phone's frame budget both drop. The camera part stays per-frame;
+   shadowTick is per-wire closure (0 after every boot → fresh on frame 1).
+3. rot was already static (no time term) — the shimmer was the per-frame
+   re-rasterization; the throttle is its fix. Cache bust v=231.

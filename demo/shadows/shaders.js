@@ -172,7 +172,13 @@ void main() {
     // THE SLOPE-SCALED BIAS hoisted out of the branch (the quad-computed
     // derivatives are garbage in non-uniform control flow)
     float slope = max(abs(dFdx(sz)), abs(dFdy(sz)));
-    float b = min(u_mode.z + u_mode.x * slope, 0.0012);
+    // THE PLAIN CAP IS 0.0004 (227p): the plain ortho spans ~60 world of
+    // light-depth, so the old 0.0012 was a ~7 cm world bias — it carved a
+    // ~10 cm lit root off every shadow (the base line) and half of the far
+    // boxes' short shadows ("почти не видны сзади"). The ground reads clear
+    // and wall receivers read the opposite wall (deeper) — nothing acnes;
+    // the cap only covers the 16-bit quantization now.
+    float b = min(u_mode.z + u_mode.x * slope, 0.0004);
     if (suv.x > 0.0 && suv.x < 1.0 && suv.y > 0.0 && suv.y < 1.0 && sz < 1.0) {
       if (techId == 1) {
         // THE PCSS PATH (L8): the blocker search over a 4-texel disk → the
@@ -326,7 +332,10 @@ fn fsMain(vin: VSOut) -> @location(0) vec4<f32> {
     let suv = vec2<f32>(s.x * 0.5 + 0.5, 0.5 - s.y * 0.5);
     let sz = s.z * 0.5 + 0.5;
     let slope = max(abs(dpdx(sz)), abs(dpdy(sz)));
-    let b = min(u.u_mode.z + u.u_mode.x * slope, 0.0012);
+    // THE PLAIN CAP IS 0.0004 (227p): see the GL twin — the old 0.0012 was
+    // a ~7 cm world bias at this ortho span: the base line + the washed-out
+    // far shadows.
+    let b = min(u.u_mode.z + u.u_mode.x * slope, 0.0004);
     if (suv.x > 0.0 && suv.x < 1.0 && suv.y > 0.0 && suv.y < 1.0 && sz < 1.0) {
       if (techId == 1) {
         // THE PCSS PATH (the GL twin)
