@@ -501,22 +501,25 @@ function csmUpdateFrustums(csm, proj) {
 }
 const point1Distance = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2])
 
-// CSM.update(): the per-frame light fit — the camera slice transformed into
-// the light orientation, the bbox, the center floored onto the texel grid,
-// the light placed at center looking along the light direction
+// CSM.update(): the light fit — the camera slice transformed into the light
+// orientation, the bbox, the center floored onto the texel grid, the light
+// placed at center looking along the light direction. THE STATIC PART IS
+// HOISTED: the orientation matrix depends only on the static light
+// direction (computed once at module scope), the camera→light transform is
+// one multiply per call (identical for every cascade).
 const _orientation = new Float32Array(16)
 const _orientationInv = new Float32Array(16)
+orientLookAt(_orientation, _origin, LIGHT_DIR, _up)
+mat4Invert(_orientationInv, _orientation)
 const _cameraToLight = new Float32Array(16)
+const _cameraWorld = new Float32Array(16)
 const _lightSpace = new CSMFrustum()
 function csmUpdate(csm, view) {
-  orientLookAt(_orientation, _origin, LIGHT_DIR, _up)
-  mat4Invert(_orientationInv, _orientation)
-  const cameraWorld = new Float32Array(16)
-  mat4Invert(cameraWorld, view)
+  mat4Invert(_cameraWorld, view)
+  mat4Multiply(_cameraToLight, _orientationInv, _cameraWorld)
   for (let i = 0; i < csm.frustums.length; i++) {
     const texelWidth = (csm.ortho[i][1] - csm.ortho[i][0]) / csm.shadowMapSize
     const texelHeight = (csm.ortho[i][2] - csm.ortho[i][3]) / csm.shadowMapSize
-    mat4Multiply(_cameraToLight, _orientationInv, cameraWorld)
     csm.frustums[i].toSpace(_cameraToLight, _lightSpace)
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity
     for (let j = 0; j < 4; j++) {
@@ -805,6 +808,26 @@ function wire(renderer, canvas, seq) {
     csmUpdateFrustums(csm, proj)
   }
 
+  // THE SHADOW AUTOUPDATE (the three.js renderer.shadowMap.autoUpdate /
+  // needsUpdate mechanism): the maps re-render ONLY when the state that
+  // feeds them changes. For the plain techs the fit is static and the scene
+  // is static — ONE raster ever, every later frame's map would be
+  // bit-identical. For CSM the light fit tracks the camera — the raster
+  // rides the camera's movement, an idle camera skips it too. The meshes
+  // keep reading the persisted maps: zero quality change, the skipped work
+  // was producing identical pixels.
+  let shadowsDirty = true // the first frame rasterizes the maps
+  // THE MESH RENDER IS PURE too (a static camera + a static scene + the
+  // IGN/Vogel terms that depend only on gl_FragCoord → bit-identical
+  // output): an idle frame skips the mesh raster as well and the compose
+  // re-presents the persisted HDR image. The canvas pass itself runs every
+  // frame (the GL canvas loses its buffer after each composite — the
+  // compose must always redraw it).
+  let sceneDirty = true
+  let lastEyeX = NaN
+  let lastEyeY = NaN
+  let lastEyeZ = NaN
+  let lastAspect = NaN
   renderer.frame((ctx, record) => {
     const eye = orbitEye()
     camPosVec[0] = eye[0]; camPosVec[1] = eye[1]; camPosVec[2] = eye[2]
@@ -812,26 +835,35 @@ function wire(renderer, canvas, seq) {
     ensureFit(ctx.aspect)
     mat4Perspective(proj, CAM_FOV, ctx.aspect, CAM_NEAR, CAM_FAR)
     mat4Multiply(vp, proj, view)
-    // THE PER-FRAME LIGHT FIT (CSM.update): the texel-snapped centers
-    if (wireTech === 'csm') csmUpdate(csm, view)
+    // THE PER-FRAME LIGHT FIT (CSM.update) — only when the camera moved
+    // (the fit is a pure function of the camera state + the static split)
+    const cameraMoved = eye[0] !== lastEyeX || eye[1] !== lastEyeY || eye[2] !== lastEyeZ || ctx.aspect !== lastAspect
+    if (cameraMoved) {
+      lastEyeX = eye[0]; lastEyeY = eye[1]; lastEyeZ = eye[2]; lastAspect = ctx.aspect
+      if (wireTech === 'csm') csmUpdate(csm, view)
+      shadowsDirty = true
+      sceneDirty = true
+    }
+    if (shadowsDirty) {
+      for (const cap of encoderCaptures) record(cap)
+      if (wireTech === 'vsm') { record(blurVCmd); record(blurHCmd) }
+      shadowsDirty = false
+    }
     if (wireTaa) {
       // the blend ramps over the first frames (the demo's own overlay)
       taVec[0] = Math.min(0.9, frameIdx * 0.06)
       mat4Invert(invVP, vp)
       const even = frameIdx % 2 === 0
-      for (const cap of encoderCaptures) record(cap)
-      if (wireTech === 'vsm') { record(blurVCmd); record(blurHCmd) }
-      record(meshCapture, { mvp: vp })
+      if (sceneDirty) record(meshCapture, { mvp: vp })
       record(even ? resolveACmd : resolveBCmd)
       record(even ? composeA : composeB)
       prevVP.set(vp)
       frameIdx++
     } else {
-      for (const cap of encoderCaptures) record(cap)
-      if (wireTech === 'vsm') { record(blurVCmd); record(blurHCmd) }
-      record(meshCapture, { mvp: vp })
+      if (sceneDirty) record(meshCapture, { mvp: vp })
       record(composeCmd)
     }
+    sceneDirty = false
   })
 
   const handle = renderer.start()

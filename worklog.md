@@ -2940,3 +2940,32 @@ shadow behavior below is a named chunk of three.js, not a rune invention.
    WG: the boots clean, every WGSL source compiles error-free on a real
    device (the fresh-page audit, scripts/wg-gate-228.mjs); bun test 2256
    pass; lint 0 errors; typecheck clean. Cache bust v=233.
+
+## Task 228b — the speed pass (the quality untouched, bit-for-bit)
+
+1. **THE SHADOW AUTOUPDATE** (the three.js renderer.shadowMap.autoUpdate /
+   needsUpdate mechanism, ported): the shadow maps re-render ONLY when the
+   state that feeds them changes. The plain techs (basic/pcf/vsm) have a
+   static fit and a static scene — ONE raster ever. CSM's light fit tracks
+   the camera — the raster rides the camera's movement, an idle camera
+   skips it. The meshes keep reading the persisted maps.
+2. **THE MESH RASTER IS PURE TOO**: a static camera + a static scene + the
+   IGN/Vogel terms that depend only on gl_FragCoord → an idle frame skips
+   the mesh raster as well; the compose re-presents the persisted HDR
+   image. The canvas pass itself runs every frame (the GL canvas loses its
+   buffer after each composite).
+3. **THE STATIC HOISTS**: the light-orientation matrix (a pure function of
+   the static light direction) computed once at module scope; the
+   camera→light transform hoisted out of the cascade loop; no per-frame
+   Float32Array allocations in csmUpdate.
+4. **THE NUMBERS** (SwiftShader, 900×600, idle — the way the scene is
+   actually watched): CSM 215 → 39 ms mean (4.6 → 25.8 fps, 5.5×), VSM
+   300 → 39 ms (3.4 → 25.8 fps, 7.7×). The 33 ms median rides the
+   headless browser's 30 fps frame clock — the real cost is lower; during
+   a drag the full pipeline runs (the three.js autoUpdate=true behavior —
+   parity kept).
+5. **THE QUALITY GATE, BIT-FOR-BIT**: the pre/post screenshots differ in
+   0 pixels on all four techs (max channel delta 0); the drag test proves
+   the shadows track the camera correctly (the CSM fit re-fits, the maps
+   re-render, the idle frames are stable at 0 diff); the WGSL audit passes
+   on a real device; 0 page errors everywhere. Cache bust v=234.
