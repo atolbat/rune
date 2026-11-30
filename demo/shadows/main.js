@@ -22,14 +22,14 @@
 //   compose      — ACES tonemap → the canvas (one canvas pass per frame).
 // The HalfFloat surface format (SurfaceOptions.format) is the HDR chain's
 // own currency; the pixel-ladder sample counts clamp honestly (WG {1,4}).
-import { createWebGpuRenderer, createWebGL2Renderer } from '../../dist/rune.esm.js?v=231'
-import { createLightFrame, lightOrthoVP, createFrequencyArena, mat4LookAt, mat4Multiply, mat4Perspective } from '../../dist/rune-kit.esm.js?v=231'
-import { cube } from '../../dist/rune.esm.js?v=231'
+import { createWebGpuRenderer, createWebGL2Renderer } from '../../dist/rune.esm.js?v=232'
+import { createLightFrame, lightOrthoVP, createFrequencyArena, mat4LookAt, mat4Multiply, mat4Perspective } from '../../dist/rune-kit.esm.js?v=232'
+import { cube } from '../../dist/rune.esm.js?v=232'
 import {
   shadowDepthShadersGL, shadowDepthWGSL, shadowDepthCsmShadersGL, shadowDepthCsmWGSL,
   meshShadersGL, meshShadersWG, blurShadersGL, blurWGSL, resolveShadersGL, resolveWGSL,
   composeFS_GLSL, composeWGSL,
-} from './shaders.js?v=231'
+} from './shaders.js?v=232'
 
 const MODE_NAMES = { webgl2: 'WebGL2', webgpu: 'WebGPU' }
 const PARAMS = new URLSearchParams(location.search)
@@ -55,7 +55,7 @@ let SHADOW_SIZE = 2048
 let HDR_SIZE = 900
 let DPR_CAP = 2
 function applyQuality() {
-  if (QUALITY === 'low') { SHADOW_SIZE = 1024; HDR_SIZE = 600; DPR_CAP = 1.5 }
+  if (QUALITY === 'low') { SHADOW_SIZE = TECH === 'vsm' ? 1024 : 2048; HDR_SIZE = 600; DPR_CAP = 1.5 }
   else { SHADOW_SIZE = 2048; HDR_SIZE = 900; DPR_CAP = 2 }
 }
 applyQuality()
@@ -438,7 +438,7 @@ function wire(renderer, canvas, seq) {
   // Evergine texel rule; the lift must not slide the ground's lookup past
   // the silhouette at the box bases: the base lit-line's other half),
   // y = the cascade debug tint
-  const mode2Vec = new Float32Array([0.5 * (32 / SHADOW_SIZE), DEBUG_CASCADE ? 1 : 0, 0, 0])
+  const mode2Vec = new Float32Array([1.4 * (32 / SHADOW_SIZE), DEBUG_CASCADE ? 1 : 0, 0, 0])
   // u_tech: x = the mode id, y = the light world diameter (the PCSS),
   // z = the VSM variance epsilon, w = the max penumbra texels
   const techVec = new Float32Array([TECH_ID[TECH], 0.28, 3e-5, 14])
@@ -519,8 +519,8 @@ function wire(renderer, canvas, seq) {
   // the blur taps step 1.5 texels of the LIVE map (a ~13-texel kernel —
   // the 227l 2.5-step ≈20-texel kernel rounded every corner and washed the
   // shadows out); the Chebyshev exponent (shaders.js) restores the contrast
-  const dirX = new Float32Array([1, 0, 1.0, 0])
-  const dirY = new Float32Array([0, 1, 1.0, 0])
+  const dirX = new Float32Array([1, 0, 0.6, 0])
+  const dirY = new Float32Array([0, 1, 0.6, 0])
   let blurXCmd = null, blurYCmd = null
   if (TECH === 'vsm') {
     const blurShader = isWG ? blurWGSL() : blurShadersGL()
@@ -597,7 +597,10 @@ function wire(renderer, canvas, seq) {
     // phone's frame budget both drop. The camera part stays per-frame.
     const shadowFresh = shadowTick % 4 === 0
     if (shadowFresh) {
-      const la = time * 0.06 // the slow arc (0.18 rad/s crawled; see 227n)
+      // THE ARC IS QUANTIZED (227q): 0.004 rad steps in sync with the
+      // 4-frame throttle — the grid is bit-identical between refreshes
+      // (zero drift), the rate stays 0.06 rad/s.
+      const la = Math.round(time * 15) * 0.004
       const dx = Math.cos(la) * 0.8
       const dy = 0.85
       const dz = Math.sin(la) * 0.8

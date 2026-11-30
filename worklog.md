@@ -2863,3 +2863,24 @@ backends, the WGSL audit green everywhere.
    shadowTick is per-wire closure (0 after every boot → fresh on frame 1).
 3. rot was already static (no time term) — the shimmer was the per-frame
    re-rasterization; the throttle is its fix. Cache bust v=231.
+
+## Task 227q — the three.js-parity pass
+
+1. **THE ATLAS AT LOW IS 2048** (pcf/pcss/csm; VSM keeps 1024 — its three
+   float surfaces would be 100 MB): the plain texels 3.9→2.0 cm, the CSM
+   far cascade 14.5→7.2 cm — THE blur complaint's physical floor halved.
+2. **THE NORMAL OFFSET 0.5 → 1.4 texels** (mode2.x — the three.js
+   normalBias mechanism, ~2.2 cm): cancels the compare's root-carve at the
+   contact (the line's net gap ≤ 0) and the texel-quantization crawl.
+3. **THE SUN QUANTIZED IN SYNC WITH THE 4-FRAME THROTTLE**: la =
+   round(time·15)·0.004 — the light-space basis is bit-identical between
+   refreshes: zero re-rasterization drift, the rate stays 0.06 rad/s.
+4. **THE CSM DISKS 1.5/1.8 texels + the far cap 0.0025** (at 2048 the
+   per-texel depth gradient halved) — the far penumbra halves.
+5. **THE PLAIN CAP 0.0003** (the root gap 1.8 cm ≤ the offset).
+6. **THE VSM VARIANCE CEILING 0.0015** (GL+WG, `var` not `let` — first
+   attempt failed the WGSL audit): the base-of-figure light band came from
+   the blurred variance exploding where the wall depth meets the clear map
+   (≈0.09 → the Chebyshev reads lit over a ~35 cm band); the ceiling kills
+   it, the smooth penumbrae stay below the ceiling. The blur step 0.6.
+7. Cache bust v=232. Gates: GL/WGSL/CLICKS/low/csm/vsm OK, flip corr 1.0.

@@ -145,10 +145,10 @@ void main() {
     // shadow"). The bias triples and the disk widens to 2.5 texels so the
     // taps average across the gradient instead of straddling it.
     float farMul = idx == 2 ? 3.0 : 1.0;
-    float farCap = idx == 2 ? 0.004 : 0.0012;
+    float farCap = idx == 2 ? 0.0025 : 0.0012;
     float b = min((u_mode.z + u_mode.x * slope) * farMul, farCap);
     if (s.x > -1.0 && s.x < 1.0 && s.y > -1.0 && s.y < 1.0 && sz < 1.0) {
-      lit = vogelLit(suv, sz, b, idx == 2 ? 2.5 : 2.0, rot);
+      lit = vogelLit(suv, sz, b, idx == 2 ? 1.8 : 1.5, rot);
       casc = float(idx);
     }
   } else if (techId == 2) {
@@ -163,6 +163,10 @@ void main() {
       vec2 m = texture(u_shadowMap, suv).rg;
       float d = sz - u_mode.z;
       float variance = max(m.g - m.r * m.r, u_tech.z);
+      // THE VARIANCE CEILING (227q): the base-of-figure band came from the
+      // blurred variance exploding where the wall depth meets the clear
+      // map — clamped here; smooth penumbrae stay below the ceiling.
+      variance = min(variance, 0.0015);
       lit = (d > m.r) ? pow(clamp(variance / (variance + d * d), 0.0, 1.0), 3.0) : 1.0;
     }
   } else {
@@ -178,7 +182,7 @@ void main() {
     // boxes' short shadows ("почти не видны сзади"). The ground reads clear
     // and wall receivers read the opposite wall (deeper) — nothing acnes;
     // the cap only covers the 16-bit quantization now.
-    float b = min(u_mode.z + u_mode.x * slope, 0.0004);
+    float b = min(u_mode.z + u_mode.x * slope, 0.0003);
     if (suv.x > 0.0 && suv.x < 1.0 && suv.y > 0.0 && suv.y < 1.0 && sz < 1.0) {
       if (techId == 1) {
         // THE PCSS PATH (L8): the blocker search over a 4-texel disk → the
@@ -310,10 +314,10 @@ fn fsMain(vin: VSOut) -> @location(0) vec4<f32> {
     // THE FAR CASCADE (227o): see the GL twin — the far bias triples and
     // the disk widens to 2.5 texels (the taps average the depth gradient).
     let farMul: f32 = select(1.0, 3.0, idx == 2);
-    let farCap: f32 = select(0.0012, 0.004, idx == 2);
+    let farCap: f32 = select(0.0012, 0.0025, idx == 2);
     let b = min((u.u_mode.z + u.u_mode.x * slope) * farMul, farCap);
     if (s.x > -1.0 && s.x < 1.0 && s.y > -1.0 && s.y < 1.0 && sz < 1.0) {
-      lit = vogelLit(suv, sz, b, select(2.0, 2.5, idx == 2), rot);
+      lit = vogelLit(suv, sz, b, select(1.5, 1.8, idx == 2), rot);
       casc = f32(idx);
     }
   } else if (techId == 2) {
@@ -324,7 +328,9 @@ fn fsMain(vin: VSOut) -> @location(0) vec4<f32> {
     if (suv.x > 0.0 && suv.x < 1.0 && suv.y > 0.0 && suv.y < 1.0 && sz < 1.0) {
       let m = textureSampleLevel(u_shadowMap, u_shadowSamp, suv, 0.0).rg;
       let d = sz - u.u_mode.z;
-      let variance = max(m.g - m.r * m.r, u.u_tech.z);
+      var variance = max(m.g - m.r * m.r, u.u_tech.z);
+      // THE VARIANCE CEILING (227q): see the GL twin — the base band died.
+      variance = min(variance, 0.0015);
       lit = select(1.0, pow(clamp(variance / (variance + d * d), 0.0, 1.0), 3.0), d > m.r);
     }
   } else {
@@ -335,7 +341,7 @@ fn fsMain(vin: VSOut) -> @location(0) vec4<f32> {
     // THE PLAIN CAP IS 0.0004 (227p): see the GL twin — the old 0.0012 was
     // a ~7 cm world bias at this ortho span: the base line + the washed-out
     // far shadows.
-    let b = min(u.u_mode.z + u.u_mode.x * slope, 0.0004);
+    let b = min(u.u_mode.z + u.u_mode.x * slope, 0.0003);
     if (suv.x > 0.0 && suv.x < 1.0 && suv.y > 0.0 && suv.y < 1.0 && sz < 1.0) {
       if (techId == 1) {
         // THE PCSS PATH (the GL twin)
