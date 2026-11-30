@@ -22,14 +22,14 @@
 //   compose      — ACES tonemap → the canvas (one canvas pass per frame).
 // The HalfFloat surface format (SurfaceOptions.format) is the HDR chain's
 // own currency; the pixel-ladder sample counts clamp honestly (WG {1,4}).
-import { createWebGpuRenderer, createWebGL2Renderer } from '../../dist/rune.esm.js?v=228'
-import { createLightFrame, lightOrthoVP, createFrequencyArena, mat4LookAt, mat4Multiply, mat4Perspective } from '../../dist/rune-kit.esm.js?v=228'
-import { cube } from '../../dist/rune.esm.js?v=228'
+import { createWebGpuRenderer, createWebGL2Renderer } from '../../dist/rune.esm.js?v=229'
+import { createLightFrame, lightOrthoVP, createFrequencyArena, mat4LookAt, mat4Multiply, mat4Perspective } from '../../dist/rune-kit.esm.js?v=229'
+import { cube } from '../../dist/rune.esm.js?v=229'
 import {
   shadowDepthShadersGL, shadowDepthWGSL, shadowDepthCsmShadersGL, shadowDepthCsmWGSL,
   meshShadersGL, meshShadersWG, blurShadersGL, blurWGSL, resolveShadersGL, resolveWGSL,
   composeFS_GLSL, composeWGSL,
-} from './shaders.js?v=228'
+} from './shaders.js?v=229'
 
 const MODE_NAMES = { webgl2: 'WebGL2', webgpu: 'WebGPU' }
 const PARAMS = new URLSearchParams(location.search)
@@ -173,8 +173,14 @@ function buildScene() {
   const normals = []
   const colors = []
   // the ground: a thin wide slab (the cube's shape scaled), top face +Y
-  const emitScaled = (cx, cy, cz, sx, sy, sz, r, g, b) => {
+  const emitScaled = (cx, cy, cz, sx, sy, sz, r, g, b, skipBottom = false) => {
     for (let i = 0; i < c.vertexCount; i++) {
+      // NO BOX BOTTOMS (227n): the -Y face is a back face for the
+      // front-culled depth pass and writes ground-level depth into the
+      // footprint interior — the base taps read it as lit: the base line.
+      // Never visible (coplanar with the ground, the camera never dips
+      // below y=0) — skipped for the boxes; the ground keeps its own.
+      if (skipBottom && c.normals[i * 3 + 1] < -0.5) continue
       positions.push(c.positions[i * 3] * sx + cx, c.positions[i * 3 + 1] * sy + cy, c.positions[i * 3 + 2] * sz + cz)
       normals.push(c.normals[i * 3], c.normals[i * 3 + 1], c.normals[i * 3 + 2])
       colors.push(r, g, b)
@@ -192,7 +198,7 @@ function buildScene() {
     const dist = 2.5 + ring * 2.8 + rand() * 1.4
     const h = 0.8 + rand() * 2.2
     const warm = 0.35 + rand() * 0.45
-    emitScaled(Math.cos(ang) * dist, h / 2, Math.sin(ang) * dist, 0.7 + rand() * 0.5, h, 0.7 + rand() * 0.5, warm, 0.42 + rand() * 0.25, 0.4 + rand() * 0.3)
+    emitScaled(Math.cos(ang) * dist, h / 2, Math.sin(ang) * dist, 0.7 + rand() * 0.5, h, 0.7 + rand() * 0.5, warm, 0.42 + rand() * 0.25, 0.4 + rand() * 0.3, true)
   }
   return {
     positions: new Float32Array(positions),
@@ -321,7 +327,7 @@ function buildCascades(csmMats, dx, dy, dz, eye, aspect) {
     // (the slice's full world diagonal + the seam margin — camera-stable),
     // and only the CENTER snaps to the texel grid: same texel size every
     // frame, sub-texel center motion quantized away.
-    const ext = (f0 - n0) * tanHalf * Math.SQRT2 * (1 + 2 * aspect * aspect) ** 0.5 + 1.5
+    const ext = (f0 - n0) * tanHalf * Math.SQRT2 * (1 + 2 * aspect * aspect) ** 0.5 + 3
     const cx = (minX + maxX) / 2
     const cy = (minY + maxY) / 2
     const wt = ext / (SHADOW_SIZE / 2)
@@ -509,8 +515,8 @@ function wire(renderer, canvas, seq) {
   // the blur taps step 1.5 texels of the LIVE map (a ~13-texel kernel —
   // the 227l 2.5-step ≈20-texel kernel rounded every corner and washed the
   // shadows out); the Chebyshev exponent (shaders.js) restores the contrast
-  const dirX = new Float32Array([1, 0, 1.5, 0])
-  const dirY = new Float32Array([0, 1, 1.5, 0])
+  const dirX = new Float32Array([1, 0, 1.2, 0])
+  const dirY = new Float32Array([0, 1, 1.2, 0])
   let blurXCmd = null, blurYCmd = null
   if (TECH === 'vsm') {
     const blurShader = isWG ? blurWGSL() : blurShadersGL()
@@ -579,7 +585,7 @@ function wire(renderer, canvas, seq) {
   renderer.frame((ctx, record) => {
     time += ctx.dt
     // the sun arcs high enough for long readable shadows
-    const la = time * 0.18
+    const la = time * 0.06 // the slow arc: the sun's rotation re-rasterizes every light-space texel grid each frame — 0.18 rad/s crawled
     const dx = Math.cos(la) * 0.8
     const dy = 0.85
     const dz = Math.sin(la) * 0.8
@@ -598,12 +604,11 @@ function wire(renderer, canvas, seq) {
       lightOrthoVP(lightVP, -dx, -dy, -dz, 0, 1, 0, 16, 0.5, 45)
       sun.setShadowMat(lightVP)
     }
-    // THE FILTER TEXEL IS LIVE (227m reverts the 227l pin): the Vogel disk,
-    // the PCSS search and the penumbra convert radii in TEXELS of the ACTUAL
-    // map — world-constant filters across the tiers. The 227l pin to 1/2048
-    // doubled the texel count at the low tier → the per-frame Vogel noise
-    // crawled ("pcf прыгает и осциллирует").
-    modeVec[1] = 1 / SHADOW_SIZE
+    // THE FILTER TEXEL IS PER-TECHNIQUE (227n): the plain maps span the
+    // whole atlas — texel 1/SHADOW_SIZE; the CSM suv spans ONE QUADRANT —
+    // texel 2/SHADOW_SIZE. The 227m single live texel left the CSM kernel
+    // sub-texel (0.75 quadrant texels): the far cascade's crawl/blur.
+    modeVec[1] = (wireTech === 'csm' ? 2 : 1) / SHADOW_SIZE
 
     if (globalThis.__loggedMvp !== true) {
       globalThis.__loggedMvp = true

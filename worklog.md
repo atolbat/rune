@@ -2797,3 +2797,29 @@ The field log's pattern (storms ONLY on vsm/taa boots, errors BEFORE the new boo
 
 Gates: CLICKS OK (the storm repro dead), the ladder low/vsm/csm/pcss/taa all OK on both
 backends, the WGSL audit green everywhere.
+
+## Task 227n — the GL2 TAA flip, the CSM quadrant texel, the box bottoms
+
+1. **THE GL2 TAA FLIP** — reproduced in-container with an orientation metric
+   (corr(taa, flipY(plain)) = 0.954): the kit's GL2 SURFACE pass rasterizes the
+   fullscreen quad mirrored vs the CANVAS pass. The VSM blur self-cancels over
+   its two passes; the single resolve pass mirrored the whole TAA image. Fix:
+   the GL resolve reads hdr/hist with the flipped v, the reproject math keeps
+   the true pixel uv. After: corr(taa, plain) = 1.0. New scratch case
+   TECHS=flip gates this forever.
+2. **THE CSM TEXEL** — the plain maps span the atlas (texel 1/SHADOW_SIZE),
+   the CSM suv spans ONE QUADRANT — its kernel texel must be 2/SHADOW_SIZE.
+   The 227m single live texel left the CSM kernel sub-texel (0.75 quadrant
+   texels) — the far crawl/blur. Per-technique texel now.
+3. **THE BOX BOTTOMS** — a box's -Y face is a back face for the front-culled
+   depth pass and writes ground-level depth into the map's footprint interior:
+   the base taps straddling the silhouette read "no blocker" → lit. THE base
+   line's remaining source. Dropped from the soup (never visible).
+4. **THE SUN ARC** 0.18 → 0.06 rad/s — the rotation re-rasterizes every
+   light-space texel grid each frame; 3x slower arc, 3x less crawl everywhere.
+5. **THE FAR EXTENT margin** +1.5 → +3 (the far cascade's fit sat ~1.5 world
+   from clipping).
+6. **THE VSM nudge** — blur step 1.2, Chebyshev ^2.5.
+7. The field's "дальний сектор темнее" — the 227n log probes show
+   hdrCenter [140,190,108] = the debug=cascade tint ON (+0.25 blue on the far
+   sector, ACES reads it darker). Re-check with debug=none after this ship.

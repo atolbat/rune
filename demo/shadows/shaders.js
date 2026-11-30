@@ -156,7 +156,7 @@ void main() {
       vec2 m = texture(u_shadowMap, suv).rg;
       float d = sz - u_mode.z;
       float variance = max(m.g - m.r * m.r, u_tech.z);
-      lit = (d > m.r) ? pow(clamp(variance / (variance + d * d), 0.0, 1.0), 2.0) : 1.0;
+      lit = (d > m.r) ? pow(clamp(variance / (variance + d * d), 0.0, 1.0), 2.5) : 1.0;
     }
   } else {
     vec3 s = v_shadow.xyz / v_shadow.w;
@@ -308,7 +308,7 @@ fn fsMain(vin: VSOut) -> @location(0) vec4<f32> {
       let m = textureSampleLevel(u_shadowMap, u_shadowSamp, suv, 0.0).rg;
       let d = sz - u.u_mode.z;
       let variance = max(m.g - m.r * m.r, u.u_tech.z);
-      lit = select(1.0, pow(clamp(variance / (variance + d * d), 0.0, 1.0), 2.0), d > m.r);
+      lit = select(1.0, pow(clamp(variance / (variance + d * d), 0.0, 1.0), 2.5), d > m.r);
     }
   } else {
     let s = vin.shadow.xyz / vin.shadow.w;
@@ -462,7 +462,14 @@ uniform mat4 u_prevVP;
 in vec2 v_uv;
 out vec4 o;
 void main() {
-  vec4 cur = texture(u_hdr, v_uv);
+  // THE GL2 SURFACE-FLIP (227n): the kit's GL2 surface pass rasterizes the
+  // fullscreen quad mirrored vs the canvas pass (the flip metric:
+  // corr(taa, flipY(plain)) = 0.954). The VSM blur self-cancels over its
+  // two passes; the single resolve pass does not — read hdr/hist flipped,
+  // keep the reproject math in the true pixel uv, and the flipped write
+  // lands upright.
+  vec2 suv = vec2(v_uv.x, 1.0 - v_uv.y);
+  vec4 cur = texture(u_hdr, suv);
   float dv = max(cur.a, 1e-4);
   float ndcY = mix(v_uv.y * 2.0 - 1.0, 1.0 - v_uv.y * 2.0, u_ta.w);
   vec4 world = u_invVP * vec4(v_uv.x * 2.0 - 1.0, ndcY, ((u_ta.y + u_ta.z) - 2.0 * u_ta.y * u_ta.z / dv) / (u_ta.z - u_ta.y), 1.0);
@@ -470,13 +477,13 @@ void main() {
   vec4 prev = u_prevVP * world;
   vec2 puv = prev.xy / prev.w * 0.5 + 0.5;
   puv.y = mix(puv.y, 1.0 - puv.y, u_ta.w);
-  vec3 hist = texture(u_hist, puv).rgb;
+  vec3 hist = texture(u_hist, vec2(puv.x, 1.0 - puv.y)).rgb;
   vec3 mn = cur.rgb;
   vec3 mx = cur.rgb;
   vec2 ts = 1.0 / vec2(textureSize(u_hdr, 0));
   for (int dy = -1; dy <= 1; dy++) {
     for (int dx = -1; dx <= 1; dx++) {
-      vec3 sc = texture(u_hdr, v_uv + vec2(float(dx), float(dy)) * ts).rgb;
+      vec3 sc = texture(u_hdr, suv + vec2(float(dx), float(dy)) * ts).rgb;
       mn = min(mn, sc);
       mx = max(mx, sc);
     }

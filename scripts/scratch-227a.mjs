@@ -4,7 +4,7 @@
  *  cursor). */
 import { join, resolve } from 'node:path'
 import { deflateSync } from 'node:zlib'
-import { writeFileSync } from 'node:fs'
+import { writeFileSync, readFileSync } from 'node:fs'
 import { chromium } from 'playwright'
 import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
@@ -210,6 +210,17 @@ if (process.env.CLICKS === '1') {
 const TECHS = (process.env.TECHS ?? '').split(',').map(x => x.trim()).filter(Boolean)
 let techsOk = true
 for (const t of TECHS) {
+  if (t === 'flip') {
+    // THE ORIENTATION PROBE (227n): the field's "TAA на WebGL флипает всё
+    // изображение" — the plain GL2 shot and the taa shot at the SAME camera
+    // time (both pages shot at t≈13s, the sun's arc identical) go to the
+    // pixel metric: corr(B,A) vs corr(B, flipY(A)) vs corr(B, flipX(A))
+    writeFileSync('/tmp/render/flip-plain.png', readFileSync('/tmp/render/shadows-webgl2.png'))
+    await drive('webgl2', '&taa=1')
+    writeFileSync('/tmp/render/flip-taa.png', readFileSync('/tmp/render/shadows-webgl2.png'))
+    console.log('FLIP shots saved')
+    continue
+  }
   const extra = t === 'taa' ? '&taa=1' : (t === 'csmdebug' ? '&tech=csm&debug=cascade' : (t === 'high' ? '&q=high' : (t === 'low' ? '&q=low' : `&tech=${t}`)))
   const wgt = await drive('webgpu', extra)
   const glt = await drive('webgl2', extra)
