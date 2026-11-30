@@ -2823,3 +2823,23 @@ backends, the WGSL audit green everywhere.
 7. The field's "дальний сектор темнее" — the 227n log probes show
    hdrCenter [140,190,108] = the debug=cascade tint ON (+0.25 blue on the far
    sector, ACES reads it darker). Re-check with debug=none after this ship.
+
+## Task 227o — the ground's own bottom face, the far straddle, the boot debounce
+
+1. **THE LIT LINE'S TRUE SOURCE (the 227n follow-through)**: the box bottoms
+   were removed, but the GROUND slab's -Y face played the same role — 0.1
+   world deeper than the receiver, it clears every bias, so the base taps
+   inside a footprint still read "no blocker" → lit. Removed as well: a
+   footprint now holds only the box's far wall (deep) or clear (lit). The
+   probe gate's expectation updated (the open map = clear [1,1,1]).
+2. **THE FAR-CASCADE STRADDLE ("дальний сектор темнее где не тень")**: the
+   far cascade's depth gradient per texel (~0.0022 normalized) is ~3x the
+   plain-map one — the 12 disk taps straddle it and false-shadow the lit
+   far ground. The far bias triples (cap 0.004 ≈ 18 cm at the far Z-span)
+   and the far disk widens to 2.5 texels (GL + WG twins).
+3. **THE BOOT DEBOUNCE**: the field's 12 boots in 23 s dropped the mobile GL
+   context twice — trailing 350 ms debounce on onMode (the last click wins).
+4. **THE VSM notch**: blur step 1.0, Chebyshev ^3.
+5. The field log's first-boot [0,0,0] probe + zero lightVP = a background
+   tab (rAF frozen, nothing rendered) — not a code bug; it recovered on the
+   first interaction. Cache bust v=230.

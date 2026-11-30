@@ -139,9 +139,16 @@ void main() {
     vec2 suv = (s.xy + 1.0) * 0.5;
     float sz = s.z * 0.5 + 0.5;
     float slope = max(abs(dFdx(sz)), abs(dFdy(sz)));
-    float b = min(u_mode.z + u_mode.x * slope, 0.0012);
+    // THE FAR CASCADE (227o): its depth gradient per texel (~0.0022) is 3x
+    // the plain-map one — the disk taps straddle it and false-shadow the
+    // lit far ground (the sector the field reads as "darker where no
+    // shadow"). The bias triples and the disk widens to 2.5 texels so the
+    // taps average across the gradient instead of straddling it.
+    float farMul = idx == 2 ? 3.0 : 1.0;
+    float farCap = idx == 2 ? 0.004 : 0.0012;
+    float b = min((u_mode.z + u_mode.x * slope) * farMul, farCap);
     if (s.x > -1.0 && s.x < 1.0 && s.y > -1.0 && s.y < 1.0 && sz < 1.0) {
-      lit = vogelLit(suv, sz, b, 2.0, rot);
+      lit = vogelLit(suv, sz, b, idx == 2 ? 2.5 : 2.0, rot);
       casc = float(idx);
     }
   } else if (techId == 2) {
@@ -156,7 +163,7 @@ void main() {
       vec2 m = texture(u_shadowMap, suv).rg;
       float d = sz - u_mode.z;
       float variance = max(m.g - m.r * m.r, u_tech.z);
-      lit = (d > m.r) ? pow(clamp(variance / (variance + d * d), 0.0, 1.0), 2.5) : 1.0;
+      lit = (d > m.r) ? pow(clamp(variance / (variance + d * d), 0.0, 1.0), 3.0) : 1.0;
     }
   } else {
     vec3 s = v_shadow.xyz / v_shadow.w;
@@ -294,9 +301,13 @@ fn fsMain(vin: VSOut) -> @location(0) vec4<f32> {
     let suv = vec2<f32>((s.x + 1.0) * 0.5, (1.0 - s.y) * 0.5);
     let sz = s.z * 0.5 + 0.5;
     let slope = max(abs(dpdx(sz)), abs(dpdy(sz)));
-    let b = min(u.u_mode.z + u.u_mode.x * slope, 0.0012);
+    // THE FAR CASCADE (227o): see the GL twin — the far bias triples and
+    // the disk widens to 2.5 texels (the taps average the depth gradient).
+    let farMul: f32 = select(1.0, 3.0, idx == 2);
+    let farCap: f32 = select(0.0012, 0.004, idx == 2);
+    let b = min((u.u_mode.z + u.u_mode.x * slope) * farMul, farCap);
     if (s.x > -1.0 && s.x < 1.0 && s.y > -1.0 && s.y < 1.0 && sz < 1.0) {
-      lit = vogelLit(suv, sz, b, 2.0, rot);
+      lit = vogelLit(suv, sz, b, select(2.0, 2.5, idx == 2), rot);
       casc = f32(idx);
     }
   } else if (techId == 2) {
@@ -308,7 +319,7 @@ fn fsMain(vin: VSOut) -> @location(0) vec4<f32> {
       let m = textureSampleLevel(u_shadowMap, u_shadowSamp, suv, 0.0).rg;
       let d = sz - u.u_mode.z;
       let variance = max(m.g - m.r * m.r, u.u_tech.z);
-      lit = select(1.0, pow(clamp(variance / (variance + d * d), 0.0, 1.0), 2.5), d > m.r);
+      lit = select(1.0, pow(clamp(variance / (variance + d * d), 0.0, 1.0), 3.0), d > m.r);
     }
   } else {
     let s = vin.shadow.xyz / vin.shadow.w;

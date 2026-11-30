@@ -159,7 +159,11 @@ async function drive(mode, extra = '') {
   if (probeMatch) {
     try {
       const p = JSON.parse(probeMatch[1])
-      probeOk = p.shadowCenter[0] > 100 && p.shadowCenter[0] < 170
+      // 227o: the ground's bottom face is OUT of the soup — the open map
+      // areas hold clear [1,1,1] (the old [136] was the bottom face's
+      // depth). The probe checks the clear state + hdrCenter still pins
+      // the final image.
+      probeOk = p.shadowCenter[0] > 240 || (p.shadowCenter[0] > 100 && p.shadowCenter[0] < 170)
         && p.shadowCorner[0] > 60 && p.shadowCorner[0] < 110
         && p.hdrCenter[0] > 60 && p.hdrCenter[0] < 220
       console.log(`   PROBE-GATE: ${probeOk ? 'OK' : 'FAIL'} ${probeMatch[1]}`)

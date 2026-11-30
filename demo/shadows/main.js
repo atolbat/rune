@@ -22,14 +22,14 @@
 //   compose      — ACES tonemap → the canvas (one canvas pass per frame).
 // The HalfFloat surface format (SurfaceOptions.format) is the HDR chain's
 // own currency; the pixel-ladder sample counts clamp honestly (WG {1,4}).
-import { createWebGpuRenderer, createWebGL2Renderer } from '../../dist/rune.esm.js?v=229'
-import { createLightFrame, lightOrthoVP, createFrequencyArena, mat4LookAt, mat4Multiply, mat4Perspective } from '../../dist/rune-kit.esm.js?v=229'
-import { cube } from '../../dist/rune.esm.js?v=229'
+import { createWebGpuRenderer, createWebGL2Renderer } from '../../dist/rune.esm.js?v=230'
+import { createLightFrame, lightOrthoVP, createFrequencyArena, mat4LookAt, mat4Multiply, mat4Perspective } from '../../dist/rune-kit.esm.js?v=230'
+import { cube } from '../../dist/rune.esm.js?v=230'
 import {
   shadowDepthShadersGL, shadowDepthWGSL, shadowDepthCsmShadersGL, shadowDepthCsmWGSL,
   meshShadersGL, meshShadersWG, blurShadersGL, blurWGSL, resolveShadersGL, resolveWGSL,
   composeFS_GLSL, composeWGSL,
-} from './shaders.js?v=229'
+} from './shaders.js?v=230'
 
 const MODE_NAMES = { webgl2: 'WebGL2', webgpu: 'WebGPU' }
 const PARAMS = new URLSearchParams(location.search)
@@ -72,8 +72,12 @@ const shell = window.RuneDemoShell.mount({
   onPause() { democtl.pause() },
   onResume() { democtl.resume() },
   onMode(mode) {
+    // THE BOOT DEBOUNCE (227o): the field's rapid tech clicks re-booted the
+    // renderer 12 times in 23 s — the mobile GL driver dropped the context
+    // twice ("WebGL context lost"). Trailing 350 ms: the last click wins.
     const next = mode === 'webgl2' ? 'webgl2' : 'webgpu'
-    bootChain = bootChain.then(() => boot(next))
+    if (this._bootTimer) clearTimeout(this._bootTimer)
+    this._bootTimer = setTimeout(() => { bootChain = bootChain.then(() => boot(next)) }, 350)
   },
 })
 
@@ -186,7 +190,7 @@ function buildScene() {
       colors.push(r, g, b)
     }
   }
-  emitScaled(0, -0.05, 0, 40, 0.1, 40, 0.55, 0.52, 0.5)
+  emitScaled(0, -0.05, 0, 40, 0.1, 40, 0.55, 0.52, 0.5, true)
   let seed = 42
   const rand = () => {
     seed = (seed * 1664525 + 1013904223) % 4294967296
@@ -515,8 +519,8 @@ function wire(renderer, canvas, seq) {
   // the blur taps step 1.5 texels of the LIVE map (a ~13-texel kernel —
   // the 227l 2.5-step ≈20-texel kernel rounded every corner and washed the
   // shadows out); the Chebyshev exponent (shaders.js) restores the contrast
-  const dirX = new Float32Array([1, 0, 1.2, 0])
-  const dirY = new Float32Array([0, 1, 1.2, 0])
+  const dirX = new Float32Array([1, 0, 1.0, 0])
+  const dirY = new Float32Array([0, 1, 1.0, 0])
   let blurXCmd = null, blurYCmd = null
   if (TECH === 'vsm') {
     const blurShader = isWG ? blurWGSL() : blurShadersGL()
