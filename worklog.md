@@ -2727,3 +2727,33 @@ THE FIELD LOG (Android 10, DPR 3, WebGPU) caught three things:
 Also noted from the field: the FIRST load's probe read zeros (the WG readback race on the
 real device — the later boots' probes were 109/86/140 healthy); not actionable in-container,
 watched on the next log.
+
+## Task 227l — the second field triage: the bias cap, the world-constant radii, the CSM seam, the storm
+
+The field log (vsm+taa boot storm, the dark-quad probes [38,38,38], "все варианты теней
+все также имеют светлую полосу у основания") drove five fixes:
+
+1. **THE LIT LINE SURVIVED 227k** because it had TWO sources: the normal offset AND the
+   slope bias blowing up near the silhouette (the receiver's depth gradient explodes on
+   the grazing rays at the shadow edge — the uncapped 1.5·slope lifted the compare
+   threshold there). Now capped on all four sites (GL pcf/pcss + WG pcf/pcss):
+   `b = min(u_mode.z + u_mode.x * slope, 0.0035)`. The 4× crop: the shadows attach, no
+   line, no acne regression.
+2. **THE LOW-TIER BLUR DOUBLING**: every filter radius (the Vogel disk, the PCSS blocker
+   search, the penumbra conversion, the VSM blur step) was measured in LIVE texels — at
+   1024 the same texel count covered twice the world. `u_mode.y` is pinned to 1/2048 and
+   the blur step is world-constant → the tiers differ only in map resolution, not filter
+   width (the "pcf блюренный", the VSM's rounded corners). The VSM crop: angular tips.
+3. **THE CSM SEAM LIT STRIP**: the neighboring cascades' fit AABBs met exactly at the
+   split; the fragment refining into the neighbor sampled out-of-bounds → lit. The fit
+   now expands 2 texels per side (the neighbors overlap, the snapped alignment holds).
+4. **THE GPU STORMS** (`Cannot read properties of null (reading 'record')`, ~20 per boot
+   on the phone): ~30 boots had leaked the WG device — stop() freed the demo surfaces but
+   the renderer's device/pipelines never died. wire()'s teardown now calls
+   `renderer.dispose()` (both backends), and the boots are chained (the boot mutex) —
+   the fast clicks no longer race the recorder. The dark quad ("один здоровый темный
+   квад, медленно крутится") = the storm killing the bind groups — treated at the root.
+5. The csm+taa/vsm+taa probes [38,38,38] in the field were the storm's aftermath, not a
+   TAA math bug — the container's taa gates stay green and the history clamp is bounded.
+
+Gates: base + high + pcss/vsm/csm/csmdebug/taa all OK, the WGSL audit green everywhere.

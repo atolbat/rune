@@ -105,7 +105,7 @@ function refreshTechBar() {
       else if (tech === 'q') { QUALITY = QUALITY === 'low' ? 'high' : 'low'; applyQuality(); u.searchParams.set('q', QUALITY) }
       else { TECH = tech; u.searchParams.set('tech', tech) }
       history.replaceState(null, '', u)
-      void boot(shell.mode)
+      bootChain = bootChain.then(() => boot(shell.mode))
     }
     bar.append(b)
   }
@@ -119,6 +119,11 @@ refreshTechBar()
 
 let active = null
 let bootSeq = 0
+// the boot mutex: the buttons fire-and-forget — overlapping async boots
+// raced the recorder (the field's `null (reading 'record')` storms); chain
+// them — a click during a boot just updates the module state, the queued
+// boot reads the LATEST TECH/TAA/QUALITY
+let bootChain = Promise.resolve()
 let yaw = 0.7
 let pitch = 0.5
 let radius = 15
@@ -155,7 +160,7 @@ async function boot(mode) {
     shell.log.error(`boot failed: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`)
     return
   }
-  if (seq !== bootSeq) { active.stop(); return }
+  if (seq !== bootSeq) { try { active.stop(); active.dispose() } catch { /* already gone */ } ; return }
   shell.setBadge(MODE_NAMES[mode] ?? mode, mode === 'webgpu' ? 'gpu' : 'gl')
   shell.markReady()
 }
@@ -312,6 +317,12 @@ function buildCascades(csmMats, dx, dy, dz, eye, aspect) {
     // THE TEXEL SNAP: the XY bounds round to the texel grid (the Z stays —
     // the depth precision does not shimmer)
     const wt = Math.max(maxX - minX, maxY - minY) / (SHADOW_SIZE / 2)
+    // THE SEAM MARGIN: the neighbors must overlap — the fragment refining
+    // into the adjacent cascade at the split samples valid depth there
+    // (out-of-bounds reads lit → the thin bright strip at the cascade
+    // boundary the field caught); 2 texels each side, snapped after
+    minX -= 2 * wt; maxX += 2 * wt
+    minY -= 2 * wt; maxY += 2 * wt
     minX = Math.floor(minX / wt) * wt
     maxX = Math.ceil(maxX / wt) * wt
     minY = Math.floor(minY / wt) * wt
@@ -398,9 +409,12 @@ function wire(renderer, canvas, seq) {
 
   const attrs = { position: { data: scene.positions, size: 3 }, normal: { data: scene.normals, size: 3 }, acolor: { data: scene.colors, size: 3 } }
   const csmGeo = TECH === 'csm' ? buildSceneCsm(scene) : null
-  // u_mode: x = the slope-bias factor, y = the shadow-map texel, z = the
-  // constant depth bias, w = the pcf radius
-  const modeVec = new Float32Array([1.5, 1 / SHADOW_SIZE, 0.0006, 0.5])
+  // u_mode: x = the slope-bias factor, y = the FILTER texel (PINNED to the
+  // high tier: the Vogel disk, the PCSS blocker search and the penumbra
+  // conversion multiply by this — with the live texel the low tier doubled
+  // every filter's world width; the map's own texel lives in the light
+  // frame's setParams), z = the constant depth bias, w = the pcf radius
+  const modeVec = new Float32Array([1.5, 1 / 2048, 0.0006, 0.5])
   // u_mode2: x = the normal-offset scale (~2 shadow-map texels in world
   // units — the Evergine rule: the bias measured in shadow-map texels),
   // y = the cascade debug tint
@@ -482,8 +496,11 @@ function wire(renderer, canvas, seq) {
   const meshCapture = hdrSurf.capture(meshCmd)
 
   // the VSM blur passes: X then Y, ping-pong shadow → blurA → blurB
-  const dirX = new Float32Array([1, 0, 2.5, 0])
-  const dirY = new Float32Array([0, 1, 2.5, 0])
+  // the blur taps step 2.5 HIGH-tier texels in uv — world-constant across
+  // the tiers (the live texel doubled the VSM world blur at low → the
+  // rounded corners the field caught)
+  const dirX = new Float32Array([1, 0, 2.5 / 2048 * SHADOW_SIZE, 0])
+  const dirY = new Float32Array([0, 1, 2.5 / 2048 * SHADOW_SIZE, 0])
   let blurXCmd = null, blurYCmd = null
   if (TECH === 'vsm') {
     const blurShader = isWG ? blurWGSL() : blurShadersGL()
@@ -571,7 +588,7 @@ function wire(renderer, canvas, seq) {
       lightOrthoVP(lightVP, -dx, -dy, -dz, 0, 1, 0, 16, 0.5, 45)
       sun.setShadowMat(lightVP)
     }
-    modeVec[1] = 1 / SHADOW_SIZE
+    modeVec[1] = 1 / 2048
 
     if (globalThis.__loggedMvp !== true) {
       globalThis.__loggedMvp = true
@@ -657,6 +674,7 @@ function wire(renderer, canvas, seq) {
   function stop() {
     handle.cancel()
     renderer.stop()
+    renderer.dispose() // the device + the pipelines die here — the boot-per-click leak fed the field's GPU storms
     shadowSurf.dispose()
     hdrSurf.dispose()
     if (blurA) blurA.dispose()
