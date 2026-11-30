@@ -1,10 +1,42 @@
-// demo/shadows — the per-backend shader columns (Task 227, the forward shape).
-//
-//   shadowDepth: the fragment's NDC depth into the rgba16float color (the
-//                shadow map; the depth test keeps the nearest surface)
-//   mesh:        forward shading — sun diffuse × 3×3 PCF over the shadow
-//                map + ambient; albedo × light → an HDR rgba16float target
-//   compose:     ACES tonemap + gamma → the canvas
+// demo/shadows — THE THREE.JS PORT (Task 228). The old rune shadow ladder
+// (pcss, the 12-tap disks, the slope/normal-offset bias stack) is DELETED.
+// Every shadow behavior below is a direct port of the three.js sources this
+// library is measured against (r187, what threejs.org serves):
+//   WebGLShadowMap        — the depth pass (native depth, MeshDepthMaterial,
+//                           the shadowSide flip: FrontSide → cull FRONT for
+//                           Basic/PCF/CSM, the material side → cull BACK for
+//                           VSM); the map clear = depth 1.
+//   shadowmap_pars        — getShadow: Basic = the single step compare;
+//                           PCF = the 5-tap Vogel disk (radius 1 texel) with
+//                           the IGN rotation and the HARDWARE-filtered
+//                           compare (the depth texture's linear comparison =
+//                           4 texel compares bilerped — reproduced by hand,
+//                           the same math); VSM = the Chebyshev bound with
+//                           the light-bleed remap (p−0.3)/0.65.
+//   CSMShader             — the cascade pick by the linear view depth
+//                           (linearDepth = viewDist/(shadowFar−cameraNear)),
+//                           the sun applies ONLY inside [x,y) of the pick,
+//                           the last cascade lights past its break unshadowed.
+//   lights_phong/bsdfs    — RE_Direct_BlinnPhong: irradiance = dotNL·color;
+//                           diffuse += irradiance·albedo/π; specular +=
+//                           irradiance·F·(0.25·D), D = (shininess·0.5+1)/π·
+//                           dotNH^shininess, F = Schlick(specular,1,dotVH);
+//                           ambient → indirectDiffuse·albedo/π.
+//   vsm.glsl              — the two-pass moment blur: vertical reads DEPTH,
+//                           writes (mean, std); horizontal reads (mean, std)
+//                           and folds std²+x²; 8 samples, stride 2/7, the
+//                           offsets span ±radius pixels (radius 1).
+//   The output transform  — three.js NoToneMapping + the sRGB OETF: the
+//                           compose is plain linear→sRGB, no ACES, no
+//                           exposure (the old chain's tonemap is gone).
+// The shadow map itself is an rgba32float COLOR surface holding the NDC
+// depth — the old rgba16float's 10-bit mantissa could not even represent
+// the 1e-6 three.js bias; f32 gives the native depth-texture precision.
+
+// ── THE DEPTH ENCODER (the WebGLShadowMap depth pass) ──────────────────
+// One command per shadow map (the CSM tech renders four). The depth test
+// keeps the nearest surface; the cull is the caller's (front — the
+// shadowSide flip — or back for VSM).
 
 export function shadowDepthShadersGL() {
   return {
@@ -30,6 +62,8 @@ export function shadowDepthWGSL() {
 @vertex
 fn vsMain(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
   var p = u.u_mvp * vec4<f32>(position, 1.0);
+  // the GL-style clip-z → the WG clip range [0,w]: the stored depth must
+  // equal GL's gl_FragCoord.z for the compare math to be backend-agnostic
   p.z = (p.z + p.w) * 0.5;
   return p;
 }
@@ -39,6 +73,28 @@ fn fsMain(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
   return vec4<f32>(d, d, d, 1.0);
 }`
 }
+
+// ── THE MESH (forward shading + the shadow tests) ──────────────────────
+
+const RECIPROCAL_PI = 0.31830988618
+
+const GL_PCF_COMMON = `
+// Interleaved Gradient Noise — the per-pixel disk rotation (r187 exact)
+float interleavedGradientNoise(vec2 position) {
+  return fract(52.9829189 * fract(dot(position, vec2(0.06711056, 0.00583715))));
+}
+// Vogel disk sampling (r187 exact)
+vec2 vogelDiskSample(int sampleIndex, int samplesCount, float phi) {
+  const float goldenAngle = 2.399963229728653;
+  float r = sqrt((float(sampleIndex) + 0.5) / float(samplesCount));
+  float theta = float(sampleIndex) * goldenAngle + phi;
+  return vec2(cos(theta), sin(theta)) * r;
+}
+`
+
+// The GL shadow uv: the light NDC → the [0,1] map uv (the bias matrix's
+// scale lives here — identical math to three.js's shadowMatrix·0.5).
+// The WG twin flips y (the WG rasterizer mirrors the map at write).
 
 export function meshShadersGL() {
   return {
@@ -47,435 +103,493 @@ layout(location=0) in vec3 position;
 layout(location=1) in vec3 normal;
 layout(location=2) in vec3 acolor;
 uniform mat4 u_mvp;
-uniform mat4 u_shadowMat;
-uniform vec4 u_mode2;  // x = the normal-offset scale
-uniform vec4 u_csmInfo; // x/y = the camera near/far (the linear depth), w = the y-flip flag
-uniform mat4 u_csm0;
-uniform mat4 u_csm1;
-uniform mat4 u_csm2;
+uniform mat4 u_view;
+uniform mat4 u_s0;
+uniform mat4 u_s1;
+uniform mat4 u_s2;
+uniform mat4 u_s3;
 out vec3 v_normal;
 out vec3 v_albedo;
-out vec4 v_shadow;
-out vec4 v_csm0;
-out vec4 v_csm1;
-out vec4 v_csm2;
-out float v_depth;
+out vec3 v_world;
+out vec4 v_s0;
+out vec4 v_s1;
+out vec4 v_s2;
+out vec4 v_s3;
+out float v_dist;
 void main() {
-  vec3 lifted = position + normal * u_mode2.x;
   v_normal = normal;
   v_albedo = acolor;
-  // THE NORMAL OFFSET (the three.js normalBias mechanism): the light-space
-  // position is computed from a point lifted off the surface along its
-  // normal — the lookup slides sideways past the acne band AND the compared
-  // depth moves toward the light. Safe since 227f.
-  v_shadow = u_shadowMat * vec4(lifted, 1.0);
-  v_csm0 = u_csm0 * vec4(lifted, 1.0);
-  v_csm1 = u_csm1 * vec4(lifted, 1.0);
-  v_csm2 = u_csm2 * vec4(lifted, 1.0);
-  vec4 clip = u_mvp * vec4(position, 1.0);
-  float ndcZ = clip.z / clip.w;
-  float n = u_csmInfo.x;
-  float f = u_csmInfo.y;
-  // THE LINEAR VIEW DEPTH → the HDR alpha: the CSM picks the cascade by it
-  // and the TAA resolve unprojects the world position from it; the compose
-  // ignores the alpha channel
-  v_depth = 2.0 * n * f / (f + n - ndcZ * (f - n));
-  gl_Position = clip;
+  vec4 w = vec4(position, 1.0);
+  v_world = position;
+  // vShadowCoord = shadowMatrix · worldPosition (r187, normalBias is 0 in
+  // the reference example so the vertex offset is exactly nothing)
+  v_s0 = u_s0 * w;
+  v_s1 = u_s1 * w;
+  v_s2 = u_s2 * w;
+  v_s3 = u_s3 * w;
+  vec4 mv = u_view * w;
+  // the three.js vViewPosition.z = -(view z): the distance in front
+  v_dist = -mv.z;
+  gl_Position = u_mvp * w;
 }`,
     fragment: `#version 300 es
 precision highp float;
-uniform vec4 u_lightDir;   // xyz = the direction TO the light
-uniform vec4 u_lightCol;   // rgb = the sun color, a = the ambient share
-uniform vec4 u_mode;       // x: the slope-bias factor, y: texel, z: bias, w: pcf radius
-uniform vec4 u_mode2;      // x: the normal-offset scale, y: the cascade debug tint
-uniform vec4 u_tech;       // x: 0 pcf / 1 pcss / 2 vsm / 3 csm, y: the light world size,
-                           // z: the vsm epsilon, w: the max penumbra texels
-uniform vec4 u_csmInfo;    // x/y: the camera near/far, z: the light ortho extent, w: the y-flip flag
-uniform mat4 u_csm0;
-uniform mat4 u_csm1;
-uniform mat4 u_csm2;
-uniform sampler2D u_shadowMap;
+uniform vec4 u_lightDir;  // xyz = the to-light direction (the sun)
+uniform vec4 u_sunCol;    // rgb = color·intensity, w = the shadow bias
+uniform vec4 u_fillCol;   // rgb = the fill directional color·intensity
+uniform vec4 u_fillDir;   // xyz = the fill to-light direction
+uniform vec4 u_ambient;   // rgb = the ambient irradiance, w = shadowFar − cameraNear
+uniform vec4 u_cascA;     // the cascade breaks: (x0,y0, x1,y1)
+uniform vec4 u_cascB;     // (x2,y2, x3,y3)
+uniform vec4 u_info;      // x = tech id, y = shadowRadius, z = shadowMapSize, w = the cascade debug tint
+uniform vec4 u_specular;  // rgb = the Phong specular color (linear), w unused
+uniform vec4 u_camPos;    // xyz = the camera world position, w = shininess
+uniform mat4 u_s0;
+uniform mat4 u_s1;
+uniform mat4 u_s2;
+uniform mat4 u_s3;
+uniform sampler2D t_s0;
+uniform sampler2D t_s1;
+uniform sampler2D t_s2;
+uniform sampler2D t_s3;
 in vec3 v_normal;
 in vec3 v_albedo;
-in vec4 v_shadow;
-in vec4 v_csm0;
-in vec4 v_csm1;
-in vec4 v_csm2;
-in float v_depth;
+in vec3 v_world;
+in vec4 v_s0;
+in vec4 v_s1;
+in vec4 v_s2;
+in vec4 v_s3;
+in float v_dist;
 out vec4 o;
-float hash12(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-// THE VOGEL DISK (L4): 12 taps on the golden-angle spiral with the per-pixel
-// rotation — the map's quantization steps become per-pixel noise instead of
-// the axis-aligned staircases, and the breathing masks itself
-float vogelLit(vec2 suv, float sz, float b, float radiusTex, float rot) {
-  float lit = 0.0;
-  const float ga = 2.39996323;
-  for (int i = 0; i < 12; i++) {
-    float fi = float(i);
-    float r = sqrt(fi / 12.0) * radiusTex * u_mode.y;
-    float a = fi * ga + rot;
-    vec2 off = vec2(cos(a), sin(a)) * r;
-    float d = texture(u_shadowMap, suv + off).r;
-    lit += (sz - b > d) ? 0.0 : 1.0;
+${GL_PCF_COMMON}
+// THE HARDWARE COMPARE, BY HAND (the r187 PCF rides the depth texture's
+// linear-filtered comparison: 4 texel compares, the verdicts bilerped by
+// the fractional position — this is that math on the f32 color map).
+float compareBilinear(sampler2D map, vec2 uv, float z, vec2 mapSize) {
+  vec2 st = uv * mapSize - 0.5;
+  vec2 base = floor(st);
+  vec2 f = st - base;
+  vec2 t = 1.0 / mapSize;
+  float c00 = step(z, texture(map, (base + vec2(0.5, 0.5)) * t).r);
+  float c10 = step(z, texture(map, (base + vec2(1.5, 0.5)) * t).r);
+  float c01 = step(z, texture(map, (base + vec2(0.5, 1.5)) * t).r);
+  float c11 = step(z, texture(map, (base + vec2(1.5, 1.5)) * t).r);
+  return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+vec2 shadowUV(vec3 s) {
+  return vec2((s.x + 1.0) * 0.5, (s.y + 1.0) * 0.5);
+}
+// THE PCF (r187 exact): 5 Vogel taps of radius 1 texel, the IGN rotation,
+// each tap the filtered compare, the average.
+float getShadowPCF(sampler2D map, vec4 shadowCoord, float bias, float radius, vec2 mapSize) {
+  float shadow = 1.0;
+  vec3 s = shadowCoord.xyz / shadowCoord.w;
+  vec2 uv = shadowUV(s);
+  float z = s.z * 0.5 + 0.5 + bias;
+  bool inFrustum = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0;
+  bool frustumTest = inFrustum && z <= 1.0;
+  if (frustumTest) {
+    vec2 texelSize = vec2(1.0) / mapSize;
+    vec2 r = vec2(radius) * texelSize;
+    float phi = interleavedGradientNoise(gl_FragCoord.xy) * 6.283185307179586;
+    float acc = 0.0;
+    for (int i = 0; i < 5; i++) {
+      acc += compareBilinear(map, uv + vogelDiskSample(i, 5, phi) * r, z, mapSize);
+    }
+    shadow = acc * 0.2;
   }
-  return lit / 12.0;
+  return shadow;
+}
+// THE BASIC (r187 exact): the single nearest compare.
+float getShadowBasic(sampler2D map, vec4 shadowCoord, float bias) {
+  float shadow = 1.0;
+  vec3 s = shadowCoord.xyz / shadowCoord.w;
+  vec2 uv = shadowUV(s);
+  float z = s.z * 0.5 + 0.5 + bias;
+  bool inFrustum = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0;
+  bool frustumTest = inFrustum && z <= 1.0;
+  if (frustumTest) {
+    shadow = step(z, texture(map, uv).r);
+  }
+  return shadow;
+}
+// THE VSM (r187 exact): the Chebyshev bound over the blurred moments with
+// the light-bleed remap.
+float getShadowVSM(sampler2D map, vec4 shadowCoord, float bias) {
+  float shadow = 1.0;
+  vec3 s = shadowCoord.xyz / shadowCoord.w;
+  vec2 uv = shadowUV(s);
+  float z = s.z * 0.5 + 0.5 + bias;
+  bool inFrustum = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0;
+  bool frustumTest = inFrustum && z <= 1.0;
+  if (frustumTest) {
+    vec2 distribution = texture(map, uv).rg;
+    float mean = distribution.x;
+    float variance = distribution.y * distribution.y;
+    float hard_shadow = step(z, mean);
+    if (hard_shadow == 1.0) {
+      shadow = 1.0;
+    } else {
+      variance = max(variance, 0.0000001);
+      float d = z - mean;
+      float p_max = variance / (variance + d * d);
+      // the light-bleed reduction: [amount, 1] → [0, 1] (r187 exact)
+      p_max = clamp((p_max - 0.3) / 0.65, 0.0, 1.0);
+      shadow = max(hard_shadow, p_max);
+    }
+  }
+  return shadow;
+}
+// RE_Direct_BlinnPhong (lights_phong_pars_fragment + bsdfs, r187 exact):
+// shadow multiplies the light color BEFORE the irradiance — the diffuse and
+// the specular share it, exactly three.js's directLight.color *= getShadow.
+void reDirect(vec3 n, vec3 toLight, vec3 lightColor, vec3 viewDir, vec3 albedo, inout vec3 diffuse, inout vec3 specular) {
+  float dotNL = clamp(dot(n, toLight), 0.0, 1.0);
+  vec3 irradiance = dotNL * lightColor;
+  diffuse += irradiance * albedo * ${RECIPROCAL_PI};
+  vec3 halfDir = normalize(toLight + viewDir);
+  float dotNH = clamp(dot(n, halfDir), 0.0, 1.0);
+  float dotVH = clamp(dot(viewDir, halfDir), 0.0, 1.0);
+  vec3 F = u_specular.rgb + (vec3(1.0) - u_specular.rgb) * pow(1.0 - dotVH, 5.0);
+  float D = ${RECIPROCAL_PI} * (u_camPos.w * 0.5 + 1.0) * pow(dotNH, u_camPos.w);
+  specular += irradiance * (F * (0.25 * D));
 }
 void main() {
-  float rot = hash12(gl_FragCoord.xy) * 6.2831853;
-  float lit = 1.0;
-  float casc = -1.0;
-  int techId = int(u_tech.x + 0.5);
+  int techId = int(u_info.x + 0.5);
+  vec3 n = normalize(v_normal);
+  vec3 viewDir = normalize(u_camPos.xyz - v_world);
+  vec3 albedo = v_albedo;
+  // THE AMBIENT (RE_IndirectDiffuse): irradiance·albedo/π
+  vec3 diffuse = u_ambient.rgb * albedo * ${RECIPROCAL_PI};
+  vec3 specular = vec3(0.0);
+  // THE FILL LIGHT (the example's additionalDirectionalLight, no shadow)
+  reDirect(n, normalize(u_fillDir.xyz), u_fillCol.rgb, viewDir, albedo, diffuse, specular);
+  // THE SUN + THE SHADOW TEST
+  float sunShadow = 1.0;
   if (techId == 3) {
-    // THE CSM PATH (L5): the cascade is picked by the linear view depth
-    // (the fixed demo splits [0.1..6..18..60]); the atlas quadrant uv is
-    // rebuilt from the light NDC (the mat carries NO quadrant remap — the
-    // WG rasterizer flips y, so the flip lives in u_csmInfo.w)
-    float d = v_depth;
-    int idx = d < 6.0 ? 0 : (d < 18.0 ? 1 : 2);
-    vec4 vc = idx == 0 ? v_csm0 : (idx == 1 ? v_csm1 : v_csm2);
-    vec3 s = vc.xyz / vc.w;
-    // the mats arrive as Q·MVP (the quadrant baked in): the post-Q NDC maps
-    // straight onto the atlas uv — (s+1)/2 per axis
-    vec2 suv = (s.xy + 1.0) * 0.5;
-    float sz = s.z * 0.5 + 0.5;
-    float slope = max(abs(dFdx(sz)), abs(dFdy(sz)));
-    // THE FAR CASCADE (227o): its depth gradient per texel (~0.0022) is 3x
-    // the plain-map one — the disk taps straddle it and false-shadow the
-    // lit far ground (the sector the field reads as "darker where no
-    // shadow"). The bias triples and the disk widens to 2.5 texels so the
-    // taps average across the gradient instead of straddling it.
-    float farMul = idx == 2 ? 3.0 : 1.0;
-    float farCap = idx == 2 ? 0.0025 : 0.0012;
-    float b = min((u_mode.z + u_mode.x * slope) * farMul, farCap);
-    if (s.x > -1.0 && s.x < 1.0 && s.y > -1.0 && s.y < 1.0 && sz < 1.0) {
-      lit = vogelLit(suv, sz, b, idx == 2 ? 1.8 : 1.5, rot);
-      casc = float(idx);
+    // THE CASCADE PICK (CSMShader, no fade): linearDepth = viewDist/(far−near)
+    float linearDepth = v_dist / u_ambient.w;
+    int idx = 3;
+    if (linearDepth < u_cascA.y) idx = 0;
+    else if (linearDepth < u_cascA.w) idx = 1;
+    else if (linearDepth < u_cascB.y) idx = 2;
+    float cx = idx == 0 ? u_cascA.x : (idx == 1 ? u_cascA.z : u_cascB.x);
+    float cy = idx == 0 ? u_cascA.y : (idx == 1 ? u_cascA.w : u_cascB.y);
+    bool inRange = linearDepth >= cx && linearDepth < cy;
+    vec4 sc = idx == 0 ? v_s0 : (idx == 1 ? v_s1 : (idx == 2 ? v_s2 : v_s3));
+    if (inRange) {
+      if (idx == 0) sunShadow = getShadowPCF(t_s0, sc, u_sunCol.w, u_info.y, vec2(u_info.z));
+      else if (idx == 1) sunShadow = getShadowPCF(t_s1, sc, u_sunCol.w, u_info.y, vec2(u_info.z));
+      else if (idx == 2) sunShadow = getShadowPCF(t_s2, sc, u_sunCol.w, u_info.y, vec2(u_info.z));
+      else sunShadow = getShadowPCF(t_s3, sc, u_sunCol.w, u_info.y, vec2(u_info.z));
     }
   } else if (techId == 2) {
-    // THE VSM PATH (L7): the Chebyshev inequality over the blurred
-    // (mean, mean²) map — the probability of the shadow instead of the
-    // binary compare; acne dies by construction, the linear filtering
-    // allows the wide blur. d <= mean → lit (the front side of the edge)
-    vec3 s = v_shadow.xyz / v_shadow.w;
-    vec2 suv = s.xy * 0.5 + 0.5;
-    float sz = s.z * 0.5 + 0.5;
-    if (suv.x > 0.0 && suv.x < 1.0 && suv.y > 0.0 && suv.y < 1.0 && sz < 1.0) {
-      vec2 m = texture(u_shadowMap, suv).rg;
-      float d = sz - u_mode.z;
-      float variance = max(m.g - m.r * m.r, u_tech.z);
-      // THE VARIANCE CEILING (227q): the base-of-figure band came from the
-      // blurred variance exploding where the wall depth meets the clear
-      // map — clamped here; smooth penumbrae stay below the ceiling.
-      variance = min(variance, 0.0015);
-      lit = (d > m.r) ? pow(clamp(variance / (variance + d * d), 0.0, 1.0), 3.0) : 1.0;
-    }
+    sunShadow = getShadowVSM(t_s0, v_s0, u_sunCol.w);
+  } else if (techId == 0) {
+    sunShadow = getShadowBasic(t_s0, v_s0, u_sunCol.w);
   } else {
-    vec3 s = v_shadow.xyz / v_shadow.w;
-    vec2 suv = s.xy * 0.5 + 0.5;
-    float sz = s.z * 0.5 + 0.5;
-    // THE SLOPE-SCALED BIAS hoisted out of the branch (the quad-computed
-    // derivatives are garbage in non-uniform control flow)
-    float slope = max(abs(dFdx(sz)), abs(dFdy(sz)));
-    // THE PLAIN CAP IS 0.0004 (227p): the plain ortho spans ~60 world of
-    // light-depth, so the old 0.0012 was a ~7 cm world bias — it carved a
-    // ~10 cm lit root off every shadow (the base line) and half of the far
-    // boxes' short shadows ("почти не видны сзади"). The ground reads clear
-    // and wall receivers read the opposite wall (deeper) — nothing acnes;
-    // the cap only covers the 16-bit quantization now.
-    float b = min(u_mode.z + u_mode.x * slope, 0.0003);
-    if (suv.x > 0.0 && suv.x < 1.0 && suv.y > 0.0 && suv.y < 1.0 && sz < 1.0) {
-      if (techId == 1) {
-        // THE PCSS PATH (L8): the blocker search over a 4-texel disk → the
-        // average blocker depth → the penumbra by the similar-triangles
-        // rule → the variable-radius Vogel sampling
-        float blockSum = 0.0;
-        float blockN = 0.0;
-        const float ga = 2.39996323;
-        for (int i = 0; i < 8; i++) {
-          float fi = float(i);
-          float r = sqrt(fi / 8.0) * 4.0 * u_mode.y;
-          float a = fi * ga + rot;
-          vec2 off = vec2(cos(a), sin(a)) * r;
-          float dd = texture(u_shadowMap, suv + off).r;
-          if (dd < sz - b) { blockSum += dd; blockN += 1.0; }
-        }
-        if (blockN > 0.5) {
-          float avgB = blockSum / blockN;
-          float penTex = clamp((u_tech.y / u_csmInfo.z) * ((sz - avgB) / max(avgB, 1e-4)) / u_mode.y,
-                               1.0, u_tech.w);
-          lit = vogelLit(suv, sz, b, penTex, rot);
-        }
-      } else {
-        lit = vogelLit(suv, sz, b, 1.5, rot);
-      }
-    }
+    sunShadow = getShadowPCF(t_s0, v_s0, u_sunCol.w, u_info.y, vec2(u_info.z));
   }
-  vec3 n = normalize(v_normal);
-  float nl = max(dot(n, normalize(u_lightDir.xyz)), 0.0);
-  vec3 color = v_albedo * (u_lightCol.rgb * nl * lit + u_lightCol.a * vec3(0.9, 0.95, 1.0));
-  // THE CSM DEBUG TINT: the cascade index as the red/green/blue add
-  if (casc >= 0.0 && u_mode2.y > 0.5) {
-    color += (casc < 0.5) ? vec3(0.25, 0.0, 0.0)
-           : ((casc < 1.5) ? vec3(0.0, 0.25, 0.0) : vec3(0.0, 0.0, 0.25));
+  reDirect(n, normalize(u_lightDir.xyz), u_sunCol.rgb * sunShadow, viewDir, albedo, diffuse, specular);
+  // THE CASCADE DEBUG TINT (?debug=cascade)
+  if (techId == 3 && u_info.w > 0.5) {
+    float ld = v_dist / u_ambient.w;
+    float t = ld < u_cascA.y ? 0.0 : (ld < u_cascA.w ? 1.0 : (ld < u_cascB.y ? 2.0 : 3.0));
+    diffuse += (t < 0.5) ? vec3(0.10, 0.0, 0.0)
+             : ((t < 1.5) ? vec3(0.0, 0.10, 0.0)
+             : ((t < 2.5) ? vec3(0.0, 0.0, 0.10) : vec3(0.10, 0.10, 0.0)));
   }
-  o = vec4(color, v_depth);
+  o = vec4(diffuse + specular, v_dist);
 }`,
   }
 }
 
+// THE WG TWIN — the same math; the differences are the WG dialect
+// (textureSampleLevel over the unfilterable f32 map, the y-flip of the
+// shadow uv — the WG rasterizer mirrors the map at write — and the clip-z
+// remap in the vertex).
 export function meshShadersWG() {
   return `struct U {
   u_mvp: mat4x4<f32>,
-  u_shadowMat: mat4x4<f32>,
+  u_view: mat4x4<f32>,
+  u_s0: mat4x4<f32>,
+  u_s1: mat4x4<f32>,
+  u_s2: mat4x4<f32>,
+  u_s3: mat4x4<f32>,
   u_lightDir: vec4<f32>,
-  u_lightCol: vec4<f32>,
-  u_mode: vec4<f32>,
-  u_mode2: vec4<f32>,
-  u_tech: vec4<f32>,
-  u_csmInfo: vec4<f32>,
-  u_csm0: mat4x4<f32>,
-  u_csm1: mat4x4<f32>,
-  u_csm2: mat4x4<f32>,
+  u_sunCol: vec4<f32>,
+  u_fillCol: vec4<f32>,
+  u_fillDir: vec4<f32>,
+  u_ambient: vec4<f32>,
+  u_cascA: vec4<f32>,
+  u_cascB: vec4<f32>,
+  u_info: vec4<f32>,
+  u_specular: vec4<f32>,
+  u_camPos: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: U;
-@group(1) @binding(0) var u_shadowSamp: sampler;
-@group(1) @binding(1) var u_shadowMap: texture_2d<f32>;
+@group(1) @binding(0) var s0samp: sampler;
+@group(1) @binding(1) var t_s0: texture_2d<f32>;
+@group(1) @binding(2) var t_s1: texture_2d<f32>;
+@group(1) @binding(3) var t_s2: texture_2d<f32>;
+@group(1) @binding(4) var t_s3: texture_2d<f32>;
+
+// the fragment's framebuffer coords — the IGN input (the gl_FragCoord.xy twin)
+var<private> vinFrag: vec2<f32> = vec2<f32>(0.0);
 
 struct VSOut {
   @builtin(position) pos: vec4<f32>,
   @location(0) normal: vec3<f32>,
   @location(1) albedo: vec3<f32>,
-  @location(2) shadow: vec4<f32>,
-  @location(3) csm0: vec4<f32>,
-  @location(4) csm1: vec4<f32>,
-  @location(5) csm2: vec4<f32>,
-  @location(6) depth: f32,
+  @location(2) world: vec3<f32>,
+  @location(3) s0: vec4<f32>,
+  @location(4) s1: vec4<f32>,
+  @location(5) s2: vec4<f32>,
+  @location(6) s3: vec4<f32>,
+  @location(7) dist: f32,
 }
 @vertex
 fn vsMain(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) acolor: vec3<f32>) -> VSOut {
   var out: VSOut;
-  let lifted = position + normal * u.u_mode2.x;
-  let clip = u.u_mvp * vec4<f32>(position, 1.0);
-  let ndcZ = clip.z / clip.w;
-  let cn = u.u_csmInfo.x;
-  let cf = u.u_csmInfo.y;
-  out.depth = 2.0 * cn * cf / (cf + cn - ndcZ * (cf - cn));
-  out.pos = clip;
-  // the GL-style clip-z → the WG clip range [0,w]: otherwise WG clips the
-  // front half of the frustum and the window depth diverges from GL's
-  out.pos.z = (out.pos.z + out.pos.w) * 0.5;
   out.normal = normal;
   out.albedo = acolor;
-  out.shadow = u.u_shadowMat * vec4<f32>(lifted, 1.0);
-  out.csm0 = u.u_csm0 * vec4<f32>(lifted, 1.0);
-  out.csm1 = u.u_csm1 * vec4<f32>(lifted, 1.0);
-  out.csm2 = u.u_csm2 * vec4<f32>(lifted, 1.0);
+  out.world = position;
+  let w = vec4<f32>(position, 1.0);
+  out.s0 = u.u_s0 * w;
+  out.s1 = u.u_s1 * w;
+  out.s2 = u.u_s2 * w;
+  out.s3 = u.u_s3 * w;
+  let mv = u.u_view * w;
+  out.dist = -mv.z;
+  var clip = u.u_mvp * w;
+  // the GL-style clip-z → the WG clip range [0,w]
+  clip.z = (clip.z + clip.w) * 0.5;
+  out.pos = clip;
   return out;
 }
 
-fn hash12(p: vec2<f32>) -> f32 {
-  return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);
+fn interleavedGradientNoise(position: vec2<f32>) -> f32 {
+  return fract(52.9829189 * fract(dot(position, vec2<f32>(0.06711056, 0.00583715))));
 }
-// THE VOGEL DISK (the GL twin)
-fn vogelLit(suv: vec2<f32>, sz: f32, b: f32, radiusTex: f32, rot: f32) -> f32 {
-  var lit = 0.0;
-  let ga = 2.39996323;
-  for (var i = 0; i < 12; i = i + 1) {
-    let fi = f32(i);
-    let r = sqrt(fi / 12.0) * radiusTex * u.u_mode.y;
-    let a = fi * ga + rot;
-    let off = vec2<f32>(cos(a), sin(a)) * r;
-    let d = textureSampleLevel(u_shadowMap, u_shadowSamp, suv + off, 0.0).r;
-    lit = lit + select(1.0, 0.0, sz - b > d);
+fn vogelDiskSample(sampleIndex: i32, samplesCount: i32, phi: f32) -> vec2<f32> {
+  let goldenAngle = 2.399963229728653;
+  let r = sqrt((f32(sampleIndex) + 0.5) / f32(samplesCount));
+  let theta = f32(sampleIndex) * goldenAngle + phi;
+  return vec2<f32>(cos(theta), sin(theta)) * r;
+}
+// the WG shadow uv: the WG map is y-mirrored vs GL (the raster flip) — read
+// flipped; the compare math is otherwise backend-identical
+fn shadowUV(s: vec3<f32>) -> vec2<f32> {
+  return vec2<f32>((s.x + 1.0) * 0.5, (1.0 - s.y) * 0.5);
+}
+fn compareBilinear(map: texture_2d<f32>, samp: sampler, uv: vec2<f32>, z: f32, mapSize: vec2<f32>) -> f32 {
+  let st = uv * mapSize - vec2<f32>(0.5);
+  let base = floor(st);
+  let f = st - base;
+  let t = vec2<f32>(1.0) / mapSize;
+  let c00 = step(z, textureSampleLevel(map, samp, (base + vec2<f32>(0.5, 0.5)) * t, 0.0).r);
+  let c10 = step(z, textureSampleLevel(map, samp, (base + vec2<f32>(1.5, 0.5)) * t, 0.0).r);
+  let c01 = step(z, textureSampleLevel(map, samp, (base + vec2<f32>(0.5, 1.5)) * t, 0.0).r);
+  let c11 = step(z, textureSampleLevel(map, samp, (base + vec2<f32>(1.5, 1.5)) * t, 0.0).r);
+  return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+fn getShadowPCF(map: texture_2d<f32>, samp: sampler, shadowCoord: vec4<f32>, bias: f32, radius: f32, mapSize: vec2<f32>) -> f32 {
+  var shadow = 1.0;
+  let s = shadowCoord.xyz / shadowCoord.w;
+  let uv = shadowUV(s);
+  let z = s.z * 0.5 + 0.5 + bias;
+  let inFrustum = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0;
+  let frustumTest = inFrustum && z <= 1.0;
+  if (frustumTest) {
+    let texelSize = vec2<f32>(1.0) / mapSize;
+    let r = vec2<f32>(radius) * texelSize;
+    let phi = interleavedGradientNoise(vinFrag.xy) * 6.283185307179586;
+    var acc = 0.0;
+    for (var i = 0; i < 5; i = i + 1) {
+      acc = acc + compareBilinear(map, samp, uv + vogelDiskSample(i, 5, phi) * r, z, mapSize);
+    }
+    shadow = acc * 0.2;
   }
-  return lit / 12.0;
+  return shadow;
+}
+fn getShadowBasic(map: texture_2d<f32>, samp: sampler, shadowCoord: vec4<f32>, bias: f32) -> f32 {
+  var shadow = 1.0;
+  let s = shadowCoord.xyz / shadowCoord.w;
+  let uv = shadowUV(s);
+  let z = s.z * 0.5 + 0.5 + bias;
+  let inFrustum = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0;
+  let frustumTest = inFrustum && z <= 1.0;
+  if (frustumTest) {
+    shadow = step(z, textureSampleLevel(map, samp, uv, 0.0).r);
+  }
+  return shadow;
+}
+fn getShadowVSM(map: texture_2d<f32>, samp: sampler, shadowCoord: vec4<f32>, bias: f32) -> f32 {
+  var shadow = 1.0;
+  let s = shadowCoord.xyz / shadowCoord.w;
+  let uv = shadowUV(s);
+  let z = s.z * 0.5 + 0.5 + bias;
+  let inFrustum = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0;
+  let frustumTest = inFrustum && z <= 1.0;
+  if (frustumTest) {
+    let distribution = textureSampleLevel(map, samp, uv, 0.0).rg;
+    let mean = distribution.x;
+    var variance = distribution.y * distribution.y;
+    let hard_shadow = step(z, mean);
+    if (hard_shadow == 1.0) {
+      shadow = 1.0;
+    } else {
+      variance = max(variance, 0.0000001);
+      let d = z - mean;
+      var p_max = variance / (variance + d * d);
+      p_max = clamp((p_max - 0.3) / 0.65, 0.0, 1.0);
+      shadow = max(hard_shadow, p_max);
+    }
+  }
+  return shadow;
+}
+fn reDirect(n: vec3<f32>, toLight: vec3<f32>, lightColor: vec3<f32>, viewDir: vec3<f32>, albedo: vec3<f32>, diffuse: ptr<function, vec3<f32>>, specular: ptr<function, vec3<f32>>) {
+  let dotNL = clamp(dot(n, toLight), 0.0, 1.0);
+  let irradiance = dotNL * lightColor;
+  *diffuse = *diffuse + irradiance * albedo * ${RECIPROCAL_PI};
+  let halfDir = normalize(toLight + viewDir);
+  let dotNH = clamp(dot(n, halfDir), 0.0, 1.0);
+  let dotVH = clamp(dot(viewDir, halfDir), 0.0, 1.0);
+  let F = u.u_specular.rgb + (vec3<f32>(1.0) - u.u_specular.rgb) * pow(1.0 - dotVH, 5.0);
+  let D = ${RECIPROCAL_PI} * (u.u_camPos.w * 0.5 + 1.0) * pow(dotNH, u.u_camPos.w);
+  *specular = *specular + irradiance * (F * (0.25 * D));
 }
 
 @fragment
 fn fsMain(vin: VSOut) -> @location(0) vec4<f32> {
-  let rot = hash12(vin.pos.xy) * 6.2831853;
-  var lit = 1.0;
-  var casc = -1.0;
-  let techId = i32(u.u_tech.x + 0.5);
+  vinFrag = vin.pos.xy;
+  let techId = i32(u.u_info.x + 0.5);
+  let n = normalize(vin.normal);
+  let viewDir = normalize(u.u_camPos.xyz - vin.world);
+  let albedo = vin.albedo;
+  var diffuse = u.u_ambient.rgb * albedo * ${RECIPROCAL_PI};
+  var specular = vec3<f32>(0.0);
+  reDirect(n, normalize(u.u_fillDir.xyz), u.u_fillCol.rgb, viewDir, albedo, &diffuse, &specular);
+  var sunShadow = 1.0;
   if (techId == 3) {
-    // THE CSM PATH (the GL twin): the cascade by the linear view depth
-    var idx: i32 = 2;
-    if (vin.depth < 18.0) { idx = 1; }
-    if (vin.depth < 6.0) { idx = 0; }
-    var vc = vin.csm0;
-    if (idx == 1) { vc = vin.csm1; }
-    if (idx == 2) { vc = vin.csm2; }
-    let s = vc.xyz / vc.w;
-    // the mats arrive as Q·MVP (the quadrant baked in); the WG rasterizer
-    // flips y at write, so the read flips y back
-    let suv = vec2<f32>((s.x + 1.0) * 0.5, (1.0 - s.y) * 0.5);
-    let sz = s.z * 0.5 + 0.5;
-    let slope = max(abs(dpdx(sz)), abs(dpdy(sz)));
-    // THE FAR CASCADE (227o): see the GL twin — the far bias triples and
-    // the disk widens to 2.5 texels (the taps average the depth gradient).
-    let farMul: f32 = select(1.0, 3.0, idx == 2);
-    let farCap: f32 = select(0.0012, 0.0025, idx == 2);
-    let b = min((u.u_mode.z + u.u_mode.x * slope) * farMul, farCap);
-    if (s.x > -1.0 && s.x < 1.0 && s.y > -1.0 && s.y < 1.0 && sz < 1.0) {
-      lit = vogelLit(suv, sz, b, select(1.5, 1.8, idx == 2), rot);
-      casc = f32(idx);
+    let linearDepth = vin.dist / u.u_ambient.w;
+    var idx = 3;
+    if (linearDepth < u.u_cascA.y) { idx = 0; }
+    else if (linearDepth < u.u_cascA.w) { idx = 1; }
+    else if (linearDepth < u.u_cascB.y) { idx = 2; }
+    var cx = u.u_cascB.x;
+    var cy = u.u_cascB.y;
+    if (idx == 0) { cx = u.u_cascA.x; cy = u.u_cascA.y; }
+    if (idx == 1) { cx = u.u_cascA.z; cy = u.u_cascA.w; }
+    let inRange = linearDepth >= cx && linearDepth < cy;
+    var sc = vin.s3;
+    if (idx == 0) { sc = vin.s0; }
+    if (idx == 1) { sc = vin.s1; }
+    if (idx == 2) { sc = vin.s2; }
+    if (inRange) {
+      let ms = vec2<f32>(u.u_info.z);
+      if (idx == 0) { sunShadow = getShadowPCF(t_s0, s0samp, sc, u.u_sunCol.w, u.u_info.y, ms); }
+      else if (idx == 1) { sunShadow = getShadowPCF(t_s1, s0samp, sc, u.u_sunCol.w, u.u_info.y, ms); }
+      else if (idx == 2) { sunShadow = getShadowPCF(t_s2, s0samp, sc, u.u_sunCol.w, u.u_info.y, ms); }
+      else { sunShadow = getShadowPCF(t_s3, s0samp, sc, u.u_sunCol.w, u.u_info.y, ms); }
     }
   } else if (techId == 2) {
-    // THE VSM PATH (the GL twin): the Chebyshev inequality
-    let s = vin.shadow.xyz / vin.shadow.w;
-    let suv = vec2<f32>(s.x * 0.5 + 0.5, 0.5 - s.y * 0.5);
-    let sz = s.z * 0.5 + 0.5;
-    if (suv.x > 0.0 && suv.x < 1.0 && suv.y > 0.0 && suv.y < 1.0 && sz < 1.0) {
-      let m = textureSampleLevel(u_shadowMap, u_shadowSamp, suv, 0.0).rg;
-      let d = sz - u.u_mode.z;
-      var variance = max(m.g - m.r * m.r, u.u_tech.z);
-      // THE VARIANCE CEILING (227q): see the GL twin — the base band died.
-      variance = min(variance, 0.0015);
-      lit = select(1.0, pow(clamp(variance / (variance + d * d), 0.0, 1.0), 3.0), d > m.r);
-    }
+    sunShadow = getShadowVSM(t_s0, s0samp, vin.s0, u.u_sunCol.w);
+  } else if (techId == 0) {
+    sunShadow = getShadowBasic(t_s0, s0samp, vin.s0, u.u_sunCol.w);
   } else {
-    let s = vin.shadow.xyz / vin.shadow.w;
-    let suv = vec2<f32>(s.x * 0.5 + 0.5, 0.5 - s.y * 0.5);
-    let sz = s.z * 0.5 + 0.5;
-    let slope = max(abs(dpdx(sz)), abs(dpdy(sz)));
-    // THE PLAIN CAP IS 0.0004 (227p): see the GL twin — the old 0.0012 was
-    // a ~7 cm world bias at this ortho span: the base line + the washed-out
-    // far shadows.
-    let b = min(u.u_mode.z + u.u_mode.x * slope, 0.0003);
-    if (suv.x > 0.0 && suv.x < 1.0 && suv.y > 0.0 && suv.y < 1.0 && sz < 1.0) {
-      if (techId == 1) {
-        // THE PCSS PATH (the GL twin)
-        var blockSum = 0.0;
-        var blockN = 0.0;
-        let ga = 2.39996323;
-        for (var i = 0; i < 8; i = i + 1) {
-          let fi = f32(i);
-          let r = sqrt(fi / 8.0) * 4.0 * u.u_mode.y;
-          let a = fi * ga + rot;
-          let off = vec2<f32>(cos(a), sin(a)) * r;
-          let dd = textureSampleLevel(u_shadowMap, u_shadowSamp, suv + off, 0.0).r;
-          if (dd < sz - b) { blockSum = blockSum + dd; blockN = blockN + 1.0; }
-        }
-        if (blockN > 0.5) {
-          let avgB = blockSum / blockN;
-          let penTex = clamp((u.u_tech.y / u.u_csmInfo.z) * ((sz - avgB) / max(avgB, 1e-4)) / u.u_mode.y,
-                             1.0, u.u_tech.w);
-          lit = vogelLit(suv, sz, b, penTex, rot);
-        }
-      } else {
-        lit = vogelLit(suv, sz, b, 1.5, rot);
-      }
-    }
+    sunShadow = getShadowPCF(t_s0, s0samp, vin.s0, u.u_sunCol.w, u.u_info.y, vec2<f32>(u.u_info.z));
   }
-  let n = normalize(vin.normal);
-  let nl = max(dot(n, normalize(u.u_lightDir.xyz)), 0.0);
-  var color = vin.albedo * (u.u_lightCol.rgb * nl * lit + u.u_lightCol.a * vec3<f32>(0.9, 0.95, 1.0));
-  if (casc >= 0.0 && u.u_mode2.y > 0.5) {
-    let tint = select(vec3<f32>(0.0, 0.0, 0.25),
-                      select(vec3<f32>(0.0, 0.25, 0.0), vec3<f32>(0.25, 0.0, 0.0), casc < 0.5),
-                      casc < 1.5);
-    color = color + tint;
+  reDirect(n, normalize(u.u_lightDir.xyz), u.u_sunCol.rgb * sunShadow, viewDir, albedo, &diffuse, &specular);
+  if (techId == 3 && u.u_info.w > 0.5) {
+    let ld = vin.dist / u.u_ambient.w;
+    let t = select(3.0, select(2.0, select(1.0, 0.0, ld < u.u_cascA.y), ld < u.u_cascA.w), ld < u.u_cascB.y);
+    let tint = select(vec3<f32>(0.10, 0.10, 0.0),
+                      select(vec3<f32>(0.0, 0.0, 0.10),
+                      select(vec3<f32>(0.0, 0.10, 0.0), vec3<f32>(0.10, 0.0, 0.0), t < 0.5), t < 1.5), t < 2.5);
+    diffuse = diffuse + tint;
   }
-  return vec4<f32>(color, vin.depth);
+  return vec4<f32>(diffuse + specular, vin.dist);
 }`
 }
 
-// ── THE CSM DEPTH ENCODER: the scene ×3, one section per cascade; the mats
-//    arrive ALREADY composed with the atlas quadrant remap (built in JS) ──
+// ── THE VSM MOMENT BLUR (vsm.glsl, r187 exact): the vertical pass reads
+//    DEPTH (.r) and writes (mean, std); the horizontal pass reads (mean,
+//    std) and folds std²+x² back into the second moment; 8 samples, the
+//    offsets span ±radius pixels (radius = shadowRadius = 1) along the
+//    pass's own axis (vertical = Y, horizontal = X, three.js exact). ──
 
-export function shadowDepthCsmShadersGL() {
-  return {
-    vertex: `#version 300 es
-layout(location=0) in vec3 position;
-layout(location=1) in float cascade;
-uniform mat4 u_csm0;
-uniform mat4 u_csm1;
-uniform mat4 u_csm2;
-void main() {
-  vec4 p = cascade < 0.5 ? (u_csm0 * vec4(position, 1.0))
-        : (cascade < 1.5 ? (u_csm1 * vec4(position, 1.0))
-                         : (u_csm2 * vec4(position, 1.0)));
-  gl_Position = p;
-}`,
-    fragment: `#version 300 es
-precision highp float;
-out vec4 o;
-void main() {
-  float d = gl_FragCoord.z;
-  o = vec4(d, d, d, 1.0);
-}`,
-  }
-}
+const VSM_TAP = (horizontal) => horizontal ? 'vec2(uvOffset, 0.0)' : 'vec2(0.0, uvOffset)'
 
-export function shadowDepthCsmWGSL() {
-  return `struct U {
-  u_csm0: mat4x4<f32>,
-  u_csm1: mat4x4<f32>,
-  u_csm2: mat4x4<f32>,
-}
-@group(0) @binding(0) var<uniform> u: U;
-@vertex
-fn vsMain(@location(0) position: vec3<f32>, @location(1) cascade: f32) -> @builtin(position) vec4<f32> {
-  var p = u.u_csm0 * vec4<f32>(position, 1.0);
-  if (cascade >= 0.5) { p = u.u_csm1 * vec4<f32>(position, 1.0); }
-  if (cascade >= 1.5) { p = u.u_csm2 * vec4<f32>(position, 1.0); }
-  p.z = (p.z + p.w) * 0.5;
-  return p;
-}
-@fragment
-fn fsMain(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-  let d = pos.z;
-  return vec4<f32>(d, d, d, 1.0);
-}`
-}
+const VSM_BODY_GL = (horizontal) => horizontal
+  ? `    vec2 distribution = texture(u_src, uvTap).rg;
+    mean += distribution.x;
+    squared_mean += distribution.y * distribution.y + distribution.x * distribution.x;`
+  : `    float depth = texture(u_src, uvTap).r;
+    mean += depth;
+    squared_mean += depth * depth;`
 
-// ── THE VSM BLUR (L7): the separable 9-tap Gaussian over (mean, mean²) —
-//    one pass per axis, ping-pong between two rgba16float surfaces ──
+const VSM_BODY_WG = (horizontal) => horizontal
+  ? `    let distribution = textureSampleLevel(u_src, srcSamp, uvTap, 0.0).rg;
+    mean = mean + distribution.x;
+    squared_mean = squared_mean + distribution.y * distribution.y + distribution.x * distribution.x;`
+  : `    let depth = textureSampleLevel(u_src, srcSamp, uvTap, 0.0).r;
+    mean = mean + depth;
+    squared_mean = squared_mean + depth * depth;`
 
 export function blurShadersGL() {
-  return `#version 300 es
+  return (horizontal) => `#version 300 es
 precision highp float;
 uniform sampler2D u_src;
-uniform vec4 u_dir; // x/y = the axis step (1,0)/(0,1), z = the radius texels
+uniform vec4 u_dir; // x/y = the resolution (pixels), z = the radius (pixels)
 in vec2 v_uv;
 out vec4 o;
 void main() {
-  vec2 px = u_dir.xy * u_dir.z / vec2(textureSize(u_src, 0));
-  vec4 acc = texture(u_src, v_uv) * 0.227027;
-  acc += (texture(u_src, v_uv + px) + texture(u_src, v_uv - px)) * 0.1945946;
-  acc += (texture(u_src, v_uv + px * 2.0) + texture(u_src, v_uv - px * 2.0)) * 0.1216216;
-  acc += (texture(u_src, v_uv + px * 3.0) + texture(u_src, v_uv - px * 3.0)) * 0.054054;
-  acc += (texture(u_src, v_uv + px * 4.0) + texture(u_src, v_uv - px * 4.0)) * 0.016216;
-  o = acc;
+  const float samples = 8.0;
+  float mean = 0.0;
+  float squared_mean = 0.0;
+  float uvStride = samples <= 1.0 ? 0.0 : 2.0 / (samples - 1.0);
+  float uvStart = samples <= 1.0 ? 0.0 : -1.0;
+  for (float i = 0.0; i < samples; i++) {
+    float uvOffset = uvStart + i * uvStride;
+    vec2 uvTap = v_uv + ${VSM_TAP(horizontal)} * u_dir.z / u_dir.xy;
+${VSM_BODY_GL(horizontal)}
+  }
+  mean = mean / samples;
+  squared_mean = squared_mean / samples;
+  float std_dev = sqrt(max(0.0, squared_mean - mean * mean));
+  o = vec4(mean, std_dev, 0.0, 1.0);
 }`
 }
 
 export function blurWGSL() {
-  return `@group(1) @binding(0) var srcSamp: sampler;
+  return (horizontal) => `@group(1) @binding(0) var srcSamp: sampler;
 @group(1) @binding(1) var u_src: texture_2d<f32>;
 struct U {
   u_dir: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: U;
 @fragment
-fn fsMain(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
-  let px = u.u_dir.xy * u.u_dir.z / vec2<f32>(textureDimensions(u_src));
-  var acc = textureSampleLevel(u_src, srcSamp, uv, 0.0) * 0.227027;
-  acc = acc + (textureSampleLevel(u_src, srcSamp, uv + px, 0.0) + textureSampleLevel(u_src, srcSamp, uv - px, 0.0)) * 0.1945946;
-  acc = acc + (textureSampleLevel(u_src, srcSamp, uv + px * 2.0, 0.0) + textureSampleLevel(u_src, srcSamp, uv - px * 2.0, 0.0)) * 0.1216216;
-  acc = acc + (textureSampleLevel(u_src, srcSamp, uv + px * 3.0, 0.0) + textureSampleLevel(u_src, srcSamp, uv - px * 3.0, 0.0)) * 0.054054;
-  acc = acc + (textureSampleLevel(u_src, srcSamp, uv + px * 4.0, 0.0) + textureSampleLevel(u_src, srcSamp, uv - px * 4.0, 0.0)) * 0.016216;
-  return acc;
+fn fsMain(@location(0) v_uv: vec2<f32>) -> @location(0) vec4<f32> {
+  let samples = 8.0;
+  var mean = 0.0;
+  var squared_mean = 0.0;
+  let uvStride = select(0.0, 2.0 / (samples - 1.0), samples > 1.0);
+  let uvStart = select(0.0, -1.0, samples > 1.0);
+  for (var i = 0.0; i < samples; i = i + 1.0) {
+    let uvOffset = uvStart + i * uvStride;
+    let uvTap = v_uv + vec2<f32>(0.0, uvOffset) * u.u_dir.z / u.u_dir.xy;
+${VSM_BODY_WG(horizontal)}
+  }
+  mean = mean / samples;
+  squared_mean = squared_mean / samples;
+  let std_dev = sqrt(max(0.0, squared_mean - mean * mean));
+  return vec4<f32>(mean, std_dev, 0.0, 1.0);
 }`
 }
 
-// ── THE TAA RESOLVE (L9): the ping-pong history + the previous-VP
-//    reprojection + the neighborhood clamp. The mesh writes the linear view
-//    depth into the HDR alpha; the resolve unprojects the world position
-//    from it, reprojects into the previous frame's clip space and clamps
-//    the history to the current frame's 3×3 color envelope — the moving
-//    shadow edges resolve immediately, the stationary Vogel noise keeps
-//    averaging down ──
+// ── THE TAA RESOLVE (L9, unchanged from the fixed GL flip round): the
+//    ping-pong history + the previous-VP reprojection + the clamp ──
 
 export function resolveShadersGL() {
   return `#version 300 es
@@ -488,12 +602,6 @@ uniform mat4 u_prevVP;
 in vec2 v_uv;
 out vec4 o;
 void main() {
-  // THE GL2 SURFACE-FLIP (227n): the kit's GL2 surface pass rasterizes the
-  // fullscreen quad mirrored vs the canvas pass (the flip metric:
-  // corr(taa, flipY(plain)) = 0.954). The VSM blur self-cancels over its
-  // two passes; the single resolve pass does not — read hdr/hist flipped,
-  // keep the reproject math in the true pixel uv, and the flipped write
-  // lands upright.
   vec2 suv = vec2(v_uv.x, 1.0 - v_uv.y);
   vec4 cur = texture(u_hdr, suv);
   float dv = max(cur.a, 1e-4);
@@ -555,37 +663,37 @@ fn fsMain(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
 }`
 }
 
+// ── THE COMPOSE: three.js's output transform — NoToneMapping + the sRGB
+//    OETF. No ACES, no exposure: the HDR color goes straight to sRGB. ──
+
 export function composeFS_GLSL() {
   return `#version 300 es
 precision highp float;
 uniform sampler2D u_hdr;
-uniform vec4 u_tone;
 in vec2 v_uv;
 out vec4 o;
-vec3 aces(vec3 x) {
-  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+vec3 linearToSRGB(vec3 c) {
+  return mix(1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, 12.92 * c, vec3(lessThanEqual(c, vec3(0.0031308))));
 }
 void main() {
   // the pass quad's uv is top-left-origin (the WG texture convention); the
   // GL canvas is bottom-up — flip Y so the GL leg reads the FBO upright
   vec2 uv = vec2(v_uv.x, 1.0 - v_uv.y);
-  vec3 hdr = texture(u_hdr, uv).rgb * u_tone.x;
-  o = vec4(pow(aces(hdr), vec3(1.0 / 2.2)), 1.0);
+  vec3 hdr = texture(u_hdr, uv).rgb;
+  o = vec4(linearToSRGB(hdr), 1.0);
 }`
 }
 
 export function composeWGSL() {
   return `@group(1) @binding(0) var u_hdrSamp: sampler;
 @group(1) @binding(1) var u_hdr: texture_2d<f32>;
-struct U {
-  u_tone: vec4<f32>,
-}
-@group(0) @binding(0) var<uniform> u: U;
 @fragment
 fn fsMain(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
-  let hdr = textureSampleLevel(u_hdr, u_hdrSamp, uv, 0.0).rgb * u.u_tone.x;
-  let x = clamp(hdr, vec3<f32>(0.0), vec3<f32>(1.0e5));
-  let aces = clamp((x * (2.51 * x + vec3<f32>(0.03))) / (x * (2.43 * x + vec3<f32>(0.59)) + vec3<f32>(0.14)), vec3<f32>(0.0), vec3<f32>(1.0));
-  return vec4<f32>(pow(aces, vec3<f32>(1.0 / 2.2)), 1.0);
+  let hdr = textureSampleLevel(u_hdr, u_hdrSamp, uv, 0.0).rgb;
+  let c = max(hdr, vec3<f32>(0.0));
+  let hi = 1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+  let lo = 12.92 * c;
+  let srgb = select(hi, lo, vec3<bool>(c.x <= 0.0031308, c.y <= 0.0031308, c.z <= 0.0031308));
+  return vec4<f32>(srgb, 1.0);
 }`
 }

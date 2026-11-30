@@ -2884,3 +2884,59 @@ backends, the WGSL audit green everywhere.
    (≈0.09 → the Chebyshev reads lit over a ~35 cm band); the ceiling kills
    it, the smooth penumbrae stay below the ceiling. The blur step 0.6.
 7. Cache bust v=232. Gates: GL/WGSL/CLICKS/low/csm/vsm OK, flip corr 1.0.
+
+## Task 228 — THE FULL REWRITE: the shadows ARE three.js now
+
+The user's verdict on 227q: nothing is solved. So the ladder was deleted and
+rebuilt as a direct port of the three.js r187 sources (what threejs.org
+serves), with the demo scene = the exact webgl_shadowmap_csm scene. Every
+shadow behavior below is a named chunk of three.js, not a rune invention.
+
+1. **THE SHADOW MAP IS AN f32 DEPTH MAP NOW** (rgba32float color surface
+   holding the NDC depth, one surface per map): the old rgba16float's
+   10-bit mantissa could not represent the reference bias at all — the
+   whole bias stack (slope caps, normal offsets, variance ceilings, the
+   4-frame throttle, the quantized sun) existed to fight that one number.
+   With f32 the reference's own 1e-6 bias works as-is; the whole stack is
+   GONE (no PCSS, no Vogel-12, no caps).
+2. **THE DEPTH PASS IS THE WebGLShadowMap DEPTH PASS**: MeshDepthMaterial
+   semantics — the shadowSide flip (FrontSide → cull FRONT for
+   Basic/PCF/CSM, the material side → cull BACK for VSM), the depth-1
+   clear, one map per cascade (four 1024² maps for CSM — not an atlas).
+3. **THE FRAGMENT TESTS ARE THE r187 CHUNKS VERBATIM**: PCF = the 5-tap
+   Vogel disk (radius 1 texel) + the IGN rotation, each tap the
+   linear-filtered compare (the hardware's 4-texel compare + bilerp,
+   reproduced by hand over the f32 map); Basic = the single nearest
+   compare; VSM = the two-pass moment blur (vsm.glsl: 8 samples, ±1
+   pixel span, vertical reads DEPTH / horizontal folds std²+x²) + the
+   Chebyshev bound with the (p−0.3)/0.65 light-bleed remap.
+4. **THE CSM IS THE ADDON'S MATH**: 4 cascades, practical splits (λ 0.5)
+   over [0.1, min(far, maxFar=1000)], the per-cascade ortho fit (the slice
+   diagonal), the per-frame light fit (the light-orientation lookAt, the
+   light-space bbox, the center FLOORED onto the texel grid, margin 200,
+   near 1 far 2000), the cascade pick by the linear view depth, the sun
+   only inside [x,y), the last cascade lit past its break. updateFrustums
+   at boot + on the aspect change — the example's animate loop does NOT
+   refit per frame, neither does the port.
+5. **THE SCENE IS THE EXAMPLE'S**: bg #454e61, camera 70° (0.1..5000) at
+   (60,60,0) orbiting (−100,10,0) with maxPolarAngle π/2, AmbientLight 1.5
+   white, the fill DirectionalLight #000020·1.5 from (200,200,200), the
+   10000² 8×8 Phong floor #252a34, 80 boxes 10³ at (−i·25, 20, ±30) with
+   scale.y = random·2+6 (a seeded LCG over the same range) alternating
+   #08d9d6/#ff2e63. The lighting is Phong verbatim: irradiance·albedo/π +
+   F·(0.25·D) specular, the shadow factor multiplies the light color
+   BEFORE the irradiance. The compose is NoToneMapping: linear→sRGB, the
+   ACES/exposure chain is gone.
+6. **THE FIX THAT MADE IT WORK**: the demo's hand-rolled mat4Invert (the
+   old demo's cofactor expansion, shipped for months) had a transposed
+   term — the CSM light-space chain scattered ±3000 units and every map
+   rasterized empty. Replaced with the library's own gl-matrix inverse;
+   the CPU trace (scripts/csm-trace-228.mjs) proves the boxes land inside
+   the cascade NDC.
+7. **GATES**: GL2 headless (SwiftShader): csm/pcf/vsm/basic all boot with
+   ZERO page errors, the screenshots match the LIVE three.js reference
+   (shot in the same browser: same sky, same shadow direction/lengths,
+   crisp bases, no light line — the crop gate confirms the contact);
+   WG: the boots clean, every WGSL source compiles error-free on a real
+   device (the fresh-page audit, scripts/wg-gate-228.mjs); bun test 2256
+   pass; lint 0 errors; typecheck clean. Cache bust v=233.

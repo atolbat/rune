@@ -1,88 +1,133 @@
-// demo/shadows (Task 227) — sun shadows over the HalfFloat chain with the
-// technique ladder switchable live (?tech=pcf|pcss|vsm|csm, ?taa=1, ?debug=cascade):
-//   shadow pass  — the depth encoder (front-face culled, the casters' EXIT
-//                  depths) into a 2048² rgba16float surface. The CSM tech
-//                  draws the scene ×3 into the atlas 2×2 quadrants: the
-//                  per-cascade ortho fit around the camera frustum slices +
-//                  the texel snapping (the MS DX-techarts formula).
-//   blur pass    — the VSM tech only: the separable 9-tap Gaussian X/Y
-//                  ping-pong over (mean, mean²) rgba16float surfaces.
-//   mesh pass    — forward shading, the tech branches in the FS:
-//                  pcf  — the 12-tap Vogel disk (L4) + the slope bias (L1)
-//                         + the normal offset (L2);
-//                  pcss — the blocker search → the similar-triangles
-//                         penumbra → the variable-radius Vogel (L8);
-//                  vsm  — the Chebyshev inequality on the blurred map (L7);
-//                  csm  — the cascade pick by the linear view depth (L5)
-//                         + the Vogel compare inside the atlas quadrant,
-//                         with the red/green/blue debug tint (?debug=cascade).
-//   resolve pass — the TAA overlay (?taa=1, L9): the ping-pong history +
-//                  the previous-VP reprojection (the mesh writes the linear
-//                  view depth into the HDR alpha) + the neighborhood clamp.
-//   compose      — ACES tonemap → the canvas (one canvas pass per frame).
-// The HalfFloat surface format (SurfaceOptions.format) is the HDR chain's
-// own currency; the pixel-ladder sample counts clamp honestly (WG {1,4}).
-import { createWebGpuRenderer, createWebGL2Renderer } from '../../dist/rune.esm.js?v=232'
-import { createLightFrame, lightOrthoVP, createFrequencyArena, mat4LookAt, mat4Multiply, mat4Perspective } from '../../dist/rune-kit.esm.js?v=232'
-import { cube } from '../../dist/rune.esm.js?v=232'
+// demo/shadows (Task 228) — THE THREE.JS PORT. The old rune shadow ladder
+// is deleted; everything here mirrors the three.js r187 behavior (the
+// sources this library is measured against), and the scene is the exact
+// scene of the reference example webgl_shadowmap_csm:
+//   scene bg #454e61 · camera 70° fov (near 0.1 far 5000) at (60,60,0)
+//   orbiting (-100,10,0) with maxPolarAngle π/2 · AmbientLight 1.5 white ·
+//   a fill DirectionalLight #000020·1.5 from (200,200,200) · 80 boxes
+//   (10³, alternating #08d9d6/#ff2e63, y 20, z ±30, x −i·25, scale.y
+//   random·2+6) on a 10000² Phong floor #252a34 (8×8 segments).
+// The shadow core (the port of WebGLShadowMap + the CSM addon):
+//   the shadow map is an rgba32float surface holding the NDC depth (the
+//   native depth-texture precision the old rgba16float could not give —
+//   the 10-bit mantissa made the 1e-6 reference bias impossible);
+//   CSM      — the CSM addon's exact math: 4 cascades, practical splits
+//              (λ 0.5) over [0.1, min(far, maxFar=1000)], the per-cascade
+//              ortho fit (the slice diagonal), the per-frame light fit
+//              (the light-space bbox, the center floored onto the texel
+//              grid, the margin 200, near 1 far 2000), the cascade pick by
+//              the linear view depth, the last cascade lit past its break;
+//   PCF      — the 5-tap Vogel disk (radius 1 texel, the IGN rotation),
+//              each tap the linear-filtered compare reproduced by hand
+//              (4 texel compares bilerped — the hardware's own math);
+//   BASIC    — the single nearest compare;
+//   VSM      — the two-pass moment blur (8 samples, ±1 pixel span) +
+//              the Chebyshev bound with the light-bleed remap;
+//   bias     — 1e-6 on the NDC z, nothing else (the reference values;
+//              the old slope/normal-offset stack is gone);
+//   lighting — Phong: ambient → albedo·irradiance/π, direct = dotNL·color
+//              (the shadow factor multiplies the light color BEFORE the
+//              irradiance, exactly three.js's directLight.color *= shadow);
+//   compose  — NoToneMapping: plain linear→sRGB, no ACES, no exposure.
+import { createWebGpuRenderer, createWebGL2Renderer } from '../../dist/rune.esm.js?v=233'
+import { createFrequencyArena, mat4LookAt, mat4Multiply, mat4Perspective } from '../../dist/rune-kit.esm.js?v=233'
+import { cube } from '../../dist/rune.esm.js?v=233'
 import {
-  shadowDepthShadersGL, shadowDepthWGSL, shadowDepthCsmShadersGL, shadowDepthCsmWGSL,
-  meshShadersGL, meshShadersWG, blurShadersGL, blurWGSL, resolveShadersGL, resolveWGSL,
+  shadowDepthShadersGL, shadowDepthWGSL,
+  meshShadersGL, meshShadersWG,
+  blurShadersGL, blurWGSL,
+  resolveShadersGL, resolveWGSL,
   composeFS_GLSL, composeWGSL,
-} from './shaders.js?v=232'
+} from './shaders.js?v=233'
 
 const MODE_NAMES = { webgl2: 'WebGL2', webgpu: 'WebGPU' }
 const PARAMS = new URLSearchParams(location.search)
-// SHADOW_SIZE / HDR_SIZE are mutable quality-tier vars (set in applyQuality())
-const EXPOSURE = 0.9
-const BOX_COUNT = Math.max(1, Math.min(48, Number(PARAMS.get('boxes')) || 24))
-const TECH_LIST = ['pcf', 'pcss', 'vsm', 'csm']
-// MUTABLE technique state — the buttons set these and re-boot (the field
-// log: seven boots all tech=pcf while the URL had accumulated tech=csm —
-// the old consts never let a click take effect without a full reload)
-let TECH = TECH_LIST.includes(PARAMS.get('tech')) ? PARAMS.get('tech') : 'pcf'
+const TECH_LIST = ['csm', 'pcf', 'vsm', 'basic']
+// THE REFERENCE DEFAULT: the linked example renders CSM over PCFShadowMap —
+// the demo boots there too (?tech=csm|pcf|vsm|basic)
+let TECH = TECH_LIST.includes(PARAMS.get('tech')) ? PARAMS.get('tech') : 'csm'
 let TAA = PARAMS.get('taa') === '1'
 let DEBUG_CASCADE = PARAMS.get('debug') === 'cascade'
-const TECH_ID = { pcf: 0, pcss: 1, vsm: 2, csm: 3 }
-// THE QUALITY TIER: auto → low on the coarse-pointer / small screens (the
-// field phone: 360×664 @ DPR 3 — the full 2048² shadow + 900² HDR + the
-// full-DPR canvas was the reported "слишком медленно"). ?q=low|high|auto.
+const TECH_ID = { basic: 0, pcf: 1, vsm: 2, csm: 3 }
+// THE QUALITY TIER: the shadow maps stay at the example's 1024²; low
+// shrinks the HDR chain and the canvas DPR (the field phone).
 const QUALITY_PARAM = PARAMS.get('q')
 let QUALITY = QUALITY_PARAM === 'low' || QUALITY_PARAM === 'high'
   ? QUALITY_PARAM
   : ((typeof matchMedia !== 'undefined' && matchMedia('(pointer: coarse)').matches) || (typeof screen !== 'undefined' && Math.min(screen.width, screen.height) < 700) ? 'low' : 'high')
-let SHADOW_SIZE = 2048
+const SHADOW_SIZE = 1024 // the example's shadowMapSize
 let HDR_SIZE = 900
 let DPR_CAP = 2
 function applyQuality() {
-  if (QUALITY === 'low') { SHADOW_SIZE = TECH === 'vsm' ? 1024 : 2048; HDR_SIZE = 600; DPR_CAP = 1.5 }
-  else { SHADOW_SIZE = 2048; HDR_SIZE = 900; DPR_CAP = 2 }
+  if (QUALITY === 'low') { HDR_SIZE = 600; DPR_CAP = 1.5 }
+  else { HDR_SIZE = 900; DPR_CAP = 2 }
 }
 applyQuality()
-// the demo's fixed cascade splits over the camera frustum [0.1..100]:
-// the near slice owns the boxes, the far one owns the long shadow tails
-const CASCADE_SPLITS = [0.1, 6, 18, 60]
+
+// ── THE CSM CONSTANTS — the reference example's constructor values ──
+// (the GUI shows defaults it never applies until touched: the addon's own
+// lightFar 2000 / lightMargin 200 are the boot values)
+const CSM_CASCADES = 4
+const CSM_MAX_FAR = 1000
+const CSM_LAMBDA = 0.5
+const CSM_LIGHT_NEAR = 1
+const CSM_LIGHT_FAR = 2000
+const CSM_LIGHT_MARGIN = 200
+const SHADOW_BIAS = 0.000001 // the addon's shadowBias default
+const SHADOW_RADIUS = 1     // the light shadow radius default
+// THE CAMERA — the example's PerspectiveCamera(70, aspect, 0.1, 5000)
+const CAM_FOV = 70 * Math.PI / 180
+const CAM_NEAR = 0.1
+const CAM_FAR = 5000
+// THE TARGET + THE LIGHT DIRECTION — the example's values
+const TARGET = [-100, 10, 0]
+// THE UP AXIS — the three.js default up (the boot path's plain light fit
+// reads it, so it must exist before `await boot`)
+const _up = [0, 1, 0]
+const _origin = [0, 0, 0]
+const LIGHT_DIR = (() => {
+  const l = Math.hypot(-1, -1, -1)
+  return [-1 / l, -1 / l, -1 / l] // the ray direction (from the light toward the scene)
+})()
+const TO_LIGHT = [-LIGHT_DIR[0], -LIGHT_DIR[1], -LIGHT_DIR[2]]
+
+// ── THE COLORS — three.js color management: the sRGB hexes the example
+//    passes become LINEAR material colors ──
+const srgbToLinear = (c) => (c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4))
+const hexToLinearRGB = (hex) => [
+  srgbToLinear(parseInt(hex.slice(1, 3), 16) / 255),
+  srgbToLinear(parseInt(hex.slice(3, 5), 16) / 255),
+  srgbToLinear(parseInt(hex.slice(5, 7), 16) / 255),
+]
+const BG = hexToLinearRGB('#454e61')
+const FLOOR_ALBEDO = hexToLinearRGB('#252a34')
+const CUBE_A = hexToLinearRGB('#08d9d6')
+const CUBE_B = hexToLinearRGB('#ff2e63')
+const FILL_COLOR = hexToLinearRGB('#000020').map((c) => c * 1.5) // DirectionalLight #000020 · 1.5
+const SPECULAR = hexToLinearRGB('#111111') // the MeshPhongMaterial default
+const AMBIENT = 1.5 // AmbientLight 0xffffff · 1.5
+const SUN_INTENSITY = 3 // the CSM light intensity default
+const SHININESS = 30 // the Phong default
 
 const democtl = { pause() {}, resume() {} }
 const shell = window.RuneDemoShell.mount({
-  title: 'rune — shadows · HDR',
-  desc: 'Sun shadows, the technique ladder: PCF / PCSS / VSM / CSM (+TAA) over a HalfFloat shadow map, both backends.',
-  hint: 'DRAG — orbit · wheel — zoom · the buttons below switch the technique.',
+  title: 'rune — shadows · the three.js port',
+  desc: 'The shadow stack rebuilt on the three.js r187 logic: the CSM addon math (4 practical cascades, the texel-snapped light fit), the Vogel PCF with the filtered compare, the moment VSM, the 1e-6 bias over an f32 depth map. The scene is the reference example webgl_shadowmap_csm.',
+  hint: 'DRAG — orbit · wheel — zoom · the buttons below switch the shadow type.',
   defaults: { mode: PARAMS.get('mode') === 'webgl2' ? 'webgl2' : 'webgpu' },
   onPause() { democtl.pause() },
   onResume() { democtl.resume() },
   onMode(mode) {
-    // THE BOOT DEBOUNCE (227o): the field's rapid tech clicks re-booted the
-    // renderer 12 times in 23 s — the mobile GL driver dropped the context
-    // twice ("WebGL context lost"). Trailing 350 ms: the last click wins.
+    // THE BOOT DEBOUNCE: rapid tech clicks re-booted the renderer 12× in
+    // 23 s once and dropped the mobile GL context — trailing 350 ms, the
+    // last click wins.
     const next = mode === 'webgl2' ? 'webgl2' : 'webgpu'
     if (this._bootTimer) clearTimeout(this._bootTimer)
     this._bootTimer = setTimeout(() => { bootChain = bootChain.then(() => boot(next)) }, 350)
   },
 })
 
-// ── the technique switcher (mounted once; a click re-boots with the new
-//    URL state so the field can share the exact configuration) ──
+// ── the shadow-type switcher (a click re-boots with the new URL state) ──
 function refreshTechBar() {
   for (const b of document.querySelectorAll('#tech-bar button')) {
     const t = b.dataset.tech
@@ -113,27 +158,44 @@ function refreshTechBar() {
     }
     bar.append(b)
   }
-  for (const t of TECH_LIST) mkBtn(t.toUpperCase(), t, `the ${t} technique`)
-  mkBtn('TAA', 'taa', 'the temporal accumulation overlay (L9)')
+  for (const t of TECH_LIST) mkBtn(t.toUpperCase(), t, `the three.js ${t} shadow type`)
+  mkBtn('TAA', 'taa', 'the temporal accumulation overlay')
   mkBtn('CASDEBUG', 'debug', 'tint the CSM cascades')
-  mkBtn(`Q·${QUALITY.toUpperCase()}`, 'q', 'the quality tier: shadow/HDR size + DPR cap')
+  mkBtn(`Q·${QUALITY.toUpperCase()}`, 'q', 'the quality tier: HDR size + DPR cap')
   document.body.append(bar)
 }
 refreshTechBar()
 
 let active = null
 let bootSeq = 0
-// the boot mutex: the buttons fire-and-forget — overlapping async boots
-// raced the recorder (the field's `null (reading 'record')` storms); chain
-// them — a click during a boot just updates the module state, the queued
-// boot reads the LATEST TECH/TAA/QUALITY
 let bootChain = Promise.resolve()
-let yaw = 0.7
-let pitch = 0.5
-let radius = 15
+
+// ── THE ORBIT — the example's OrbitControls around (-100,10,0), the boot
+//    position (60,60,0), maxPolarAngle π/2 ──
+const polarOf = (eye) => {
+  const dx = eye[0] - TARGET[0]
+  const dy = eye[1] - TARGET[1]
+  const dz = eye[2] - TARGET[2]
+  const r = Math.hypot(dx, dy, dz)
+  return { yaw: Math.atan2(dz, dx), pitch: Math.acos(Math.min(1, Math.max(-1, dy / r))), dist: r }
+}
+const INIT_EYE = [60, 60, 0]
+const INIT = polarOf(INIT_EYE)
+let yaw = INIT.yaw
+let pitch = INIT.pitch
+let dist = INIT.dist
 let dragging = false
 let lastX = 0
 let lastY = 0
+function orbitEye() {
+  const s = Math.sin(pitch)
+  const c = Math.cos(pitch)
+  return [
+    TARGET[0] + dist * s * Math.cos(yaw),
+    TARGET[1] + dist * c,
+    TARGET[2] + dist * s * Math.sin(yaw),
+  ]
+}
 
 shell.log.info(`WebGPU: ${typeof navigator !== 'undefined' && 'gpu' in navigator ? 'present' : 'missing'} · WebGL2: ${typeof WebGL2RenderingContext !== 'undefined' ? 'present' : 'missing'}`)
 await boot(shell.mode)
@@ -150,7 +212,7 @@ async function boot(mode) {
   const canvas = document.createElement('canvas')
   canvas.id = 'canvas'
   shell.slot.append(canvas)
-  shell.log.event(`Booting: ${MODE_NAMES[mode] ?? mode} · tech=${TECH}${TAA ? '+taa' : ''} · q=${QUALITY} (shadow ${SHADOW_SIZE}², hdr ${HDR_SIZE}², dpr≤${DPR_CAP})`)
+  shell.log.event(`Booting: ${MODE_NAMES[mode] ?? mode} · tech=${TECH}${TAA ? '+taa' : ''} · q=${QUALITY} (shadow 1024² f32 ×${TECH === 'csm' ? 4 : 1}, hdr ${HDR_SIZE}², dpr≤${DPR_CAP})`)
   try {
     if (mode === 'webgpu') {
       if (typeof navigator === 'undefined' || !('gpu' in navigator)) throw new Error('WebGPU is not available in this browser — switch the toggle to WebGL2')
@@ -169,40 +231,53 @@ async function boot(mode) {
   shell.markReady()
 }
 
-// ── the geometry: prims cube() (the library's own windings) merged into one soup ──
-
+// ── THE SCENE — the exact webgl_shadowmap_csm content. The example seeds
+//    its box heights with Math.random(); this port uses a deterministic
+//    LCG over the same [6, 8] scale range so both backends render the same
+//    city. ──
 function buildScene() {
-  const c = cube(0.5) // 1×1×1, 36 verts, correct outward windings + normals
+  const c = cube(5) // the example's BoxGeometry(10,10,10): 10³ centered
   const positions = []
   const normals = []
   const colors = []
-  // the ground: a thin wide slab (the cube's shape scaled), top face +Y
-  const emitScaled = (cx, cy, cz, sx, sy, sz, r, g, b, skipBottom = false) => {
+  const emitBox = (cx, cy, cz, sy, r, g, b) => {
     for (let i = 0; i < c.vertexCount; i++) {
-      // NO BOX BOTTOMS (227n): the -Y face is a back face for the
-      // front-culled depth pass and writes ground-level depth into the
-      // footprint interior — the base taps read it as lit: the base line.
-      // Never visible (coplanar with the ground, the camera never dips
-      // below y=0) — skipped for the boxes; the ground keeps its own.
-      if (skipBottom && c.normals[i * 3 + 1] < -0.5) continue
-      positions.push(c.positions[i * 3] * sx + cx, c.positions[i * 3 + 1] * sy + cy, c.positions[i * 3 + 2] * sz + cz)
+      positions.push(c.positions[i * 3] + cx, c.positions[i * 3 + 1] * sy + cy, c.positions[i * 3 + 2] + cz)
       normals.push(c.normals[i * 3], c.normals[i * 3 + 1], c.normals[i * 3 + 2])
       colors.push(r, g, b)
     }
   }
-  emitScaled(0, -0.05, 0, 40, 0.1, 40, 0.55, 0.52, 0.5, true)
+  // the floor: PlaneGeometry(10000, 10000, 8, 8) rotated -π/2 — 8×8 quads,
+  // +Y up, Phong #252a34, castShadow + receiveShadow
+  const N = 8
+  const HALF = 5000
+  const step = (2 * HALF) / N
+  const fr = FLOOR_ALBEDO
+  for (let iz = 0; iz < N; iz++) {
+    for (let ix = 0; ix < N; ix++) {
+      const x0 = -HALF + ix * step
+      const x1 = x0 + step
+      const z0 = -HALF + iz * step
+      const z1 = z0 + step
+      // two triangles per quad, the +Y normal, the CCW seen from above
+      positions.push(x0, 0, z0, x0, 0, z1, x1, 0, z1, x0, 0, z0, x1, 0, z1, x1, 0, z0)
+      for (let k = 0; k < 6; k++) { normals.push(0, 1, 0); colors.push(fr[0], fr[1], fr[2]) }
+    }
+  }
+  // the 40×2 boxes: cube1 at (−i·25, 20, 30), cube2 at (−i·25, 20, −30),
+  // scale.y = random·2+6, the colors alternate by the example's parity
   let seed = 42
   const rand = () => {
     seed = (seed * 1664525 + 1013904223) % 4294967296
     return seed / 4294967296
   }
-  for (let i = 0; i < BOX_COUNT; i++) {
-    const ring = 1 + (i % 3)
-    const ang = (i / BOX_COUNT) * Math.PI * 2 + rand() * 0.4
-    const dist = 2.5 + ring * 2.8 + rand() * 1.4
-    const h = 0.8 + rand() * 2.2
-    const warm = 0.35 + rand() * 0.45
-    emitScaled(Math.cos(ang) * dist, h / 2, Math.sin(ang) * dist, 0.7 + rand() * 0.5, h, 0.7 + rand() * 0.5, warm, 0.42 + rand() * 0.25, 0.4 + rand() * 0.3, true)
+  for (let i = 0; i < 40; i++) {
+    const s1 = rand() * 2 + 6
+    const s2 = rand() * 2 + 6
+    const c1 = i % 2 === 0 ? CUBE_A : CUBE_B
+    const c2 = i % 2 === 0 ? CUBE_B : CUBE_A
+    emitBox(-i * 25, 20, 30, s1, c1[0], c1[1], c1[2])
+    emitBox(-i * 25, 20, -30, s2, c2[0], c2[1], c2[2])
   }
   return {
     positions: new Float32Array(positions),
@@ -212,20 +287,7 @@ function buildScene() {
   }
 }
 
-// the CSM encoder's geometry: the scene ×3, one section per cascade, with a
-// per-vertex cascade index — ONE draw fills all three atlas quadrants (and
-// ONE clear keeps them)
-function buildSceneCsm(scene) {
-  const positions = new Float32Array(scene.positions.length * 3)
-  const cascades = new Float32Array(scene.vertexCount * 3)
-  for (let k = 0; k < 3; k++) {
-    positions.set(scene.positions, k * scene.positions.length)
-    cascades.fill(k, k * scene.vertexCount, (k + 1) * scene.vertexCount)
-  }
-  return { positions, cascades, count: scene.vertexCount * 3 }
-}
-
-// ── the small mat4 kit the demo needs beyond rune-kit's exports ──
+// ── the mat4 kit (GL column-major, the three.js conventions) ──
 
 function mat4Ortho(out, l, r, b, t, n, f) {
   out.fill(0)
@@ -244,121 +306,300 @@ function mat4Identity(out) {
 }
 
 function mat4Invert(out, m) {
-  const a = m
-  const i = new Float32Array(16)
-  i[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] + a[13] * a[6] * a[11] - a[13] * a[7] * a[10]
-  i[4] = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15] - a[8] * a[7] * a[14] - a[12] * a[6] * a[11] + a[12] * a[7] * a[10]
-  i[8] = a[4] * a[9] * a[15] - a[4] * a[11] * a[13] - a[8] * a[5] * a[15] + a[8] * a[7] * a[13] + a[12] * a[5] * a[11] - a[12] * a[7] * a[9]
-  i[12] = -a[4] * a[9] * a[14] + a[4] * a[10] * a[13] + a[8] * a[5] * a[14] - a[8] * a[6] * a[13] - a[12] * a[5] * a[10] + a[12] * a[6] * a[9]
-  i[1] = -a[1] * a[10] * a[15] + a[1] * a[11] * a[14] + a[9] * a[2] * a[15] - a[9] * a[3] * a[14] - a[13] * a[2] * a[11] + a[13] * a[3] * a[10]
-  i[5] = a[0] * a[10] * a[15] - a[0] * a[11] * a[14] - a[8] * a[2] * a[15] + a[8] * a[3] * a[14] + a[12] * a[2] * a[11] - a[12] * a[3] * a[10]
-  i[9] = -a[0] * a[9] * a[15] + a[0] * a[11] * a[13] + a[8] * a[1] * a[15] - a[8] * a[3] * a[13] - a[12] * a[1] * a[11] + a[12] * a[3] * a[9]
-  i[13] = a[0] * a[9] * a[14] - a[0] * a[10] * a[13] - a[8] * a[1] * a[14] + a[8] * a[2] * a[13] + a[12] * a[1] * a[10] - a[12] * a[2] * a[9]
-  i[2] = a[1] * a[6] * a[15] - a[1] * a[7] * a[14] - a[5] * a[2] * a[15] + a[5] * a[3] * a[14] + a[13] * a[2] * a[7] - a[13] * a[3] * a[6]
-  i[6] = -a[0] * a[6] * a[15] + a[0] * a[7] * a[14] + a[4] * a[2] * a[15] - a[4] * a[3] * a[14] - a[12] * a[2] * a[7] + a[12] * a[3] * a[6]
-  i[10] = a[0] * a[5] * a[15] - a[0] * a[7] * a[13] - a[4] * a[1] * a[15] + a[4] * a[3] * a[13] + a[12] * a[1] * a[7] - a[12] * a[3] * a[5]
-  i[14] = -a[0] * a[5] * a[14] + a[0] * a[6] * a[13] + a[4] * a[1] * a[14] - a[4] * a[2] * a[13] - a[12] * a[1] * a[6] + a[12] * a[2] * a[5]
-  i[3] = -a[1] * a[6] * a[11] + a[1] * a[7] * a[10] + a[5] * a[2] * a[11] - a[5] * a[3] * a[10] - a[9] * a[2] * a[7] + a[9] * a[3] * a[6]
-  i[7] = a[0] * a[6] * a[11] - a[0] * a[7] * a[10] - a[4] * a[2] * a[11] + a[4] * a[3] * a[10] + a[8] * a[2] * a[7] - a[8] * a[3] * a[6]
-  i[11] = -a[0] * a[5] * a[11] + a[0] * a[7] * a[9] + a[4] * a[1] * a[11] - a[4] * a[3] * a[9] - a[8] * a[1] * a[7] + a[8] * a[3] * a[5]
-  i[15] = a[0] * a[5] * a[10] - a[0] * a[6] * a[9] - a[4] * a[1] * a[10] + a[4] * a[2] * a[9] + a[8] * a[1] * a[6] - a[8] * a[2] * a[5]
-  const det = a[0] * i[0] + a[1] * i[4] + a[2] * i[8] + a[3] * i[12]
-  if (Math.abs(det) < 1e-10) { mat4Identity(out); return }
-  for (let k = 0; k < 16; k++) out[k] = i[k] / det
+  // THE LIBRARY'S OWN INVERSE (packages/math mat4Ext.ts, the gl-matrix
+  // algorithm verbatim — the demo's old hand-rolled cofactor expansion had
+  // a transposed term and broke the light-space transform chain)
+  const a00 = m[0], a01 = m[1], a02 = m[2], a03 = m[3]
+  const a10 = m[4], a11 = m[5], a12 = m[6], a13 = m[7]
+  const a20 = m[8], a21 = m[9], a22 = m[10], a23 = m[11]
+  const a30 = m[12], a31 = m[13], a32 = m[14], a33 = m[15]
+
+  const b00 = a00 * a11 - a01 * a10
+  const b01 = a00 * a12 - a02 * a10
+  const b02 = a00 * a13 - a03 * a10
+  const b03 = a01 * a12 - a02 * a11
+  const b04 = a01 * a13 - a03 * a11
+  const b05 = a02 * a13 - a03 * a12
+  const b06 = a20 * a31 - a21 * a30
+  const b07 = a20 * a32 - a22 * a30
+  const b08 = a20 * a33 - a23 * a30
+  const b09 = a21 * a32 - a22 * a31
+  const b10 = a21 * a33 - a23 * a31
+  const b11 = a22 * a33 - a23 * a32
+
+  let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06
+  if (!det) { mat4Identity(out); return }
+  det = 1 / det
+
+  out[0] = (a11 * b11 - a12 * b10 + a13 * b09) * det
+  out[1] = (a02 * b10 - a01 * b11 - a03 * b09) * det
+  out[2] = (a31 * b05 - a32 * b04 + a33 * b03) * det
+  out[3] = (a22 * b04 - a21 * b05 - a23 * b03) * det
+  out[4] = (a12 * b08 - a10 * b11 - a13 * b07) * det
+  out[5] = (a00 * b11 - a02 * b08 + a03 * b07) * det
+  out[6] = (a32 * b02 - a30 * b05 - a33 * b01) * det
+  out[7] = (a20 * b05 - a22 * b02 + a23 * b01) * det
+  out[8] = (a10 * b10 - a11 * b08 + a13 * b06) * det
+  out[9] = (a01 * b08 - a00 * b10 - a03 * b06) * det
+  out[10] = (a30 * b04 - a31 * b02 + a33 * b00) * det
+  out[11] = (a21 * b02 - a20 * b04 - a23 * b00) * det
+  out[12] = (a11 * b07 - a10 * b09 - a12 * b06) * det
+  out[13] = (a00 * b09 - a01 * b07 + a02 * b06) * det
+  out[14] = (a31 * b01 - a30 * b03 - a32 * b00) * det
+  out[15] = (a20 * b03 - a21 * b01 + a22 * b00) * det
+  return out
 }
 
-const vecNormalize = v => {
+function vecNormalize(v) {
   const l = Math.hypot(v[0], v[1], v[2]) || 1
   return [v[0] / l, v[1] / l, v[2] / l]
 }
-const vecCross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+function vecCross(a, b) {
+  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
 function mat4Vec4(m, v) {
-  return [
-    m[0] * v[0] + m[4] * v[1] + m[8] * v[2] + m[12] * v[3],
-    m[1] * v[0] + m[5] * v[1] + m[9] * v[2] + m[13] * v[3],
-    m[2] * v[0] + m[6] * v[1] + m[10] * v[2] + m[14] * v[3],
-    m[3] * v[0] + m[7] * v[1] + m[11] * v[2] + m[15] * v[3],
-  ]
+  const x = m[0] * v[0] + m[4] * v[1] + m[8] * v[2] + m[12] * (v[3] ?? 1)
+  const y = m[1] * v[0] + m[5] * v[1] + m[9] * v[2] + m[13] * (v[3] ?? 1)
+  const z = m[2] * v[0] + m[6] * v[1] + m[10] * v[2] + m[14] * (v[3] ?? 1)
+  const w = m[3] * v[0] + m[7] * v[1] + m[11] * v[2] + m[15] * (v[3] ?? 1)
+  return w !== 0 ? [x / w, y / w, z / w] : [x, y, z]
 }
 
-// THE CASCADE BUILD (L5): the camera frustum slices → the light-space ortho
-// bounds → THE TEXEL SNAPPING (the MS DX-techarts «Moving the Light in
-// Texel-Sized Increments»: floor/ceil the XY bounds to the world-units-
-// per-texel grid) → the quadrant remap composed into the final mat
-function buildCascades(csmMats, dx, dy, dz, eye, aspect) {
-  const target = [0, 1, 0]
-  const up = [0, 1, 0]
-  const fwd = vecNormalize([target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]])
-  const right = vecNormalize(vecCross(fwd, up))
-  const upv = vecCross(right, fwd)
-  const ln = vecNormalize([dx, dy, dz]) // the direction TO the light
-  const viewV = new Float32Array(16)
-  const projV = new Float32Array(16)
-  const qm = new Float32Array(16)
-  const mvp = new Float32Array(16)
-  const tanHalf = Math.tan(Math.PI / 8)
-  for (let k = 0; k < 3; k++) {
-    const n0 = CASCADE_SPLITS[k]
-    const f0 = CASCADE_SPLITS[k + 1]
-    const corners = []
-    for (const z of [n0, f0]) {
-      const c = [eye[0] + fwd[0] * z, eye[1] + fwd[1] * z, eye[2] + fwd[2] * z]
-      const h = tanHalf * z
-      const w = h * aspect
-      for (const sy of [-1, 1]) for (const sx of [-1, 1]) {
-        corners.push([
-          c[0] + right[0] * w * sx + upv[0] * h * sy,
-          c[1] + right[1] * w * sx + upv[1] * h * sy,
-          c[2] + right[2] * w * sx + upv[2] * h * sy,
-        ])
+// the three.js Matrix4.lookAt: the light-orientation basis (an ORIENTATION
+// matrix, not a view): z = eye − target, x = up×z, y = z×x, translation eye
+function orientLookAt(out, eye, target, up) {
+  const z = vecNormalize([eye[0] - target[0], eye[1] - target[1], eye[2] - target[2]])
+  let x = vecCross(up, z)
+  const xl = Math.hypot(x[0], x[1], x[2]) || 1
+  x = [x[0] / xl, x[1] / xl, x[2] / xl]
+  const y = vecCross(z, x)
+  out.set([x[0], x[1], x[2], 0, y[0], y[1], y[2], 0, z[0], z[1], z[2], 0, eye[0], eye[1], eye[2], 1])
+}
+
+// ── THE CSMFrustum PORT (examples/jsm/csm/CSMFrustum.js, r187 exact) ──
+
+class CSMFrustum {
+  constructor() {
+    // the WebGL clip z ∈ [−1, 1] (webGL: true — the rune matrices are the
+    // GL convention on both backends)
+    this.zNear = -1
+    this.zFar = 1
+    this.near = [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]]
+    this.far = [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]]
+  }
+
+  setFromProjectionMatrix(proj, maxFar) {
+    // 3 --- 0  vertices.near/far order
+    // |     |
+    // 2 --- 1
+    const corners = [[1, 1], [1, -1], [-1, -1], [-1, 1]]
+    const inv = new Float32Array(16)
+    mat4Invert(inv, proj)
+    for (let j = 0; j < 4; j++) {
+      const n = mat4Vec4(inv, [corners[j][0], corners[j][1], this.zNear])
+      this.near[j] = n
+      const f = mat4Vec4(inv, [corners[j][0], corners[j][1], this.zFar])
+      const absZ = Math.abs(f[2])
+      const s = Math.min(maxFar / absZ, 1.0)
+      this.far[j] = [f[0] * s, f[1] * s, f[2] * s]
+    }
+  }
+
+  split(breaks, target) {
+    while (breaks.length > target.length) target.push(new CSMFrustum())
+    target.length = breaks.length
+    const near = this.near[0][2]
+    const far = this.far[0][2]
+    const lerp3 = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+    for (let i = 0; i < breaks.length; i++) {
+      const cascade = target[i]
+      if (i === 0) {
+        for (let j = 0; j < 4; j++) cascade.near[j] = [...this.near[j]]
+      } else {
+        const alpha = (breaks[i - 1] * far - near) / (far - near)
+        for (let j = 0; j < 4; j++) cascade.near[j] = lerp3(this.near[j], this.far[j], alpha)
+      }
+      if (i === breaks.length - 1) {
+        for (let j = 0; j < 4; j++) cascade.far[j] = [...this.far[j]]
+      } else {
+        const alpha = (breaks[i] * far - near) / (far - near)
+        for (let j = 0; j < 4; j++) cascade.far[j] = lerp3(this.near[j], this.far[j], alpha)
       }
     }
-    // the light camera looks from the sun side toward the slice center
-    const center = [eye[0] + fwd[0] * (n0 + f0) / 2, eye[1] + fwd[1] * (n0 + f0) / 2, eye[2] + fwd[2] * (n0 + f0) / 2]
-    const eyeL = [center[0] + ln[0] * 30, center[1] + ln[1] * 30, center[2] + ln[2] * 30]
-    mat4LookAt(viewV, eyeL[0], eyeL[1], eyeL[2], center[0], center[1], center[2], 0, 1, 0)
-    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity
-    for (const p of corners) {
-      const v = mat4Vec4(viewV, [p[0], p[1], p[2], 1])
-      minX = Math.min(minX, v[0] / v[3]); maxX = Math.max(maxX, v[0] / v[3])
-      minY = Math.min(minY, v[1] / v[3]); maxY = Math.max(maxY, v[1] / v[3])
-      minZ = Math.min(minZ, v[2] / v[3]); maxZ = Math.max(maxZ, v[2] / v[3])
+  }
+
+  toSpace(cameraMatrix, target) {
+    for (let i = 0; i < 4; i++) {
+      target.near[i] = mat4Vec4(cameraMatrix, this.near[i])
+      target.far[i] = mat4Vec4(cameraMatrix, this.far[i])
     }
-    // THE CONSTANT EXTENT + THE CENTER SNAP (227m): the fit AABB's extent
-    // changed with the camera every frame — each cascade's texel size
-    // breathed and the shadow edges shimmered hard, the far cascade the
-    // worst (the tiniest texels). The extent is now CONSTANT per split
-    // (the slice's full world diagonal + the seam margin — camera-stable),
-    // and only the CENTER snaps to the texel grid: same texel size every
-    // frame, sub-texel center motion quantized away.
-    const ext = (f0 - n0) * tanHalf * Math.SQRT2 * (1 + 2 * aspect * aspect) ** 0.5 + 3
-    const cx = (minX + maxX) / 2
-    const cy = (minY + maxY) / 2
-    const wt = ext / (SHADOW_SIZE / 2)
-    const sx = Math.round(cx / wt) * wt
-    const sy = Math.round(cy / wt) * wt
-    minX = sx - ext; maxX = sx + ext
-    minY = sy - ext; maxY = sy + ext
-    mat4Ortho(projV, minX, maxX, minY, maxY, -maxZ - 2, -minZ + 2)
-    mat4Multiply(mvp, projV, viewV)
-    // the atlas quadrant remap: the NDC [-1,1] → the quadrant's ndc
-    const qx0 = (k % 2) * 0.5
-    const qy0 = Math.floor(k / 2) * 0.5
-    qm.fill(0)
-    qm[0] = 0.5; qm[5] = 0.5; qm[10] = 1; qm[15] = 1
-    qm[12] = 2 * qx0 - 0.5
-    qm[13] = 2 * qy0 - 0.5
-    mat4Multiply(csmMats[k], qm, mvp)
   }
 }
+
+// ── THE CSM ADDON PORT (examples/jsm/csm/CSM.js, r187 exact) ──
+// The breaks/frustums/ortho bounds are computed at boot and on the aspect
+// change (the example's updateFrustums — its animate loop does NOT refit
+// them per frame); the per-frame update() only re-positions the light (the
+// texel-snapped center).
+
+function practicalSplit(amount, near, far, lambda, target) {
+  const uniformArray = []
+  const logArray = []
+  // logarithmicSplit
+  for (let i = 1; i < amount; i++) logArray.push((near * (far / near) ** (i / amount)) / far)
+  logArray.push(1)
+  // uniformSplit
+  for (let i = 1; i < amount; i++) uniformArray.push((near + (far - near) * i / amount) / far)
+  uniformArray.push(1)
+  for (let i = 1; i < amount; i++) {
+    target.push(uniformArray[i - 1] + (logArray[i - 1] - uniformArray[i - 1]) * lambda)
+  }
+  target.push(1)
+}
+
+function makeCSM() {
+  const csm = {
+    cascades: CSM_CASCADES,
+    maxFar: CSM_MAX_FAR,
+    shadowMapSize: SHADOW_SIZE,
+    lightMargin: CSM_LIGHT_MARGIN,
+    breaks: [],
+    frustums: [],
+    ortho: [], // the FIXED per-cascade [left, right, top, bottom]
+    breakVecs: [new Float32Array([0, 0, 0, 0]), new Float32Array([0, 0, 0, 0])],
+  }
+  // _getBreaks (practical, λ 0.5, over [cameraNear, min(far, maxFar)])
+  practicalSplit(CSM_CASCADES, CAM_NEAR, Math.min(CAM_FAR, CSM_MAX_FAR), CSM_LAMBDA, csm.breaks)
+  // the extended breaks (CSM._getExtendedBreaks): [prev, break] per cascade
+  for (let i = 0; i < CSM_CASCADES; i++) {
+    const a = csm.breaks[i]
+    const prev = csm.breaks[i - 1] || 0
+    if (i < 2) { csm.breakVecs[0][i * 2] = prev; csm.breakVecs[0][i * 2 + 1] = a }
+    else { csm.breakVecs[1][(i - 2) * 2] = prev; csm.breakVecs[1][(i - 2) * 2 + 1] = a }
+  }
+  return csm
+}
+
+// _initCascades + _updateShadowBounds — the boot-time fit (the example's
+// camera placement at construction)
+function csmUpdateFrustums(csm, proj) {
+  csm.mainFrustum = new CSMFrustum()
+  csm.mainFrustum.setFromProjectionMatrix(proj, csm.maxFar)
+  csm.frustums = []
+  csm.mainFrustum.split(csm.breaks, csm.frustums)
+  // _updateShadowBounds: the slice diagonal over the fixed light extents
+  csm.ortho = []
+  for (let i = 0; i < csm.frustums.length; i++) {
+    const frustum = csm.frustums[i]
+    const point1 = frustum.far[0]
+    const point2 = point1Distance(point1, frustum.far[2]) > point1Distance(point1, frustum.near[2])
+      ? frustum.far[2]
+      : frustum.near[2]
+    const squaredBBWidth = point1Distance(point1, point2)
+    csm.ortho.push([-squaredBBWidth / 2, squaredBBWidth / 2, squaredBBWidth / 2, -squaredBBWidth / 2])
+  }
+}
+const point1Distance = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+// CSM.update(): the per-frame light fit — the camera slice transformed into
+// the light orientation, the bbox, the center floored onto the texel grid,
+// the light placed at center looking along the light direction
+const _orientation = new Float32Array(16)
+const _orientationInv = new Float32Array(16)
+const _cameraToLight = new Float32Array(16)
+const _lightSpace = new CSMFrustum()
+function csmUpdate(csm, view) {
+  orientLookAt(_orientation, _origin, LIGHT_DIR, _up)
+  mat4Invert(_orientationInv, _orientation)
+  const cameraWorld = new Float32Array(16)
+  mat4Invert(cameraWorld, view)
+  for (let i = 0; i < csm.frustums.length; i++) {
+    const texelWidth = (csm.ortho[i][1] - csm.ortho[i][0]) / csm.shadowMapSize
+    const texelHeight = (csm.ortho[i][2] - csm.ortho[i][3]) / csm.shadowMapSize
+    mat4Multiply(_cameraToLight, _orientationInv, cameraWorld)
+    csm.frustums[i].toSpace(_cameraToLight, _lightSpace)
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity
+    for (let j = 0; j < 4; j++) {
+      for (const v of [_lightSpace.near[j], _lightSpace.far[j]]) {
+        minX = Math.min(minX, v[0]); maxX = Math.max(maxX, v[0])
+        minY = Math.min(minY, v[1]); maxY = Math.max(maxY, v[1])
+        minZ = Math.min(minZ, v[2]); maxZ = Math.max(maxZ, v[2])
+      }
+    }
+    const cx = (minX + maxX) / 2
+    const cy = (minY + maxY) / 2
+    const cz = maxZ + csm.lightMargin
+    // the texel snap: floor onto the light-space texel grid (r187 exact)
+    const sx = Math.floor(cx / texelWidth) * texelWidth
+    const sy = Math.floor(cy / texelHeight) * texelHeight
+    // back to the world space through the orientation matrix
+    const center = mat4Vec4(_orientation, [sx, sy, cz])
+    const lightTarget = [center[0] + LIGHT_DIR[0], center[1] + LIGHT_DIR[1], center[2] + LIGHT_DIR[2]]
+    mat4LookAt(csm.lightViews[i], center[0], center[1], center[2], lightTarget[0], lightTarget[1], lightTarget[2], 0, 1, 0)
+    mat4Ortho(csm.lightProjs[i], csm.ortho[i][0], csm.ortho[i][1], csm.ortho[i][3], csm.ortho[i][2], CSM_LIGHT_NEAR, CSM_LIGHT_FAR)
+    mat4Multiply(csm.matrices[i], csm.lightProjs[i], csm.lightViews[i])
+  }
+}
+
+function makeCSMState() {
+  const csm = makeCSM()
+  csm.lightViews = []
+  csm.lightProjs = []
+  csm.matrices = []
+  for (let i = 0; i < CSM_CASCADES; i++) {
+    csm.lightViews.push(new Float32Array(16))
+    csm.lightProjs.push(new Float32Array(16))
+    csm.matrices.push(new Float32Array(16))
+    mat4Identity(csm.matrices[i])
+  }
+  return csm
+}
+
+// ── THE PLAIN LIGHT (basic/pcf/vsm) — one shadow camera over the visible
+//    band, fitted once and snapped onto its own texel grid (what a three.js
+//    user sets on DirectionalLight.shadow.camera for this scene) ──
+function plainLightVP() {
+  const center = TARGET
+  const lightPos = [center[0] - LIGHT_DIR[0] * 600, center[1] - LIGHT_DIR[1] * 600, center[2] - LIGHT_DIR[2] * 600]
+  const viewV = new Float32Array(16)
+  mat4LookAt(viewV, lightPos[0], lightPos[1], lightPos[2], center[0], center[1], center[2], 0, 1, 0)
+  // the light-space fit over the visible band (the boxes' region + their
+  // shadow tails toward −x)
+  const f = vecNormalize([center[0] - lightPos[0], center[1] - lightPos[1], center[2] - lightPos[2]])
+  const right = vecNormalize(vecCross(f, _up))
+  const upv = vecCross(right, f)
+  const boxMin = [-350, 0, -45]
+  const boxMax = [150, 70, 45]
+  const corners = []
+  for (const x of [boxMin[0], boxMax[0]]) for (const y of [boxMin[1], boxMax[1]]) for (const z of [boxMin[2], boxMax[2]]) corners.push([x, y, z])
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity
+  for (const p of corners) {
+    const pr = p[0] * right[0] + p[1] * right[1] + p[2] * right[2]
+    const pu = p[0] * upv[0] + p[1] * upv[1] + p[2] * upv[2]
+    minX = Math.min(minX, pr); maxX = Math.max(maxX, pr)
+    minY = Math.min(minY, pu); maxY = Math.max(maxY, pu)
+  }
+  const spanX = (maxX - minX) * 1.05
+  const spanY = (maxY - minY) * 1.05
+  const texel = Math.max(spanX, spanY) / SHADOW_SIZE
+  const cx = Math.floor((minX + maxX) / 2 / texel) * texel
+  const cy = Math.floor((minY + maxY) / 2 / texel) * texel
+  const projV = new Float32Array(16)
+  mat4Ortho(projV, cx - spanX / 2, cx + spanX / 2, cy - spanY / 2, cy + spanY / 2, CSM_LIGHT_NEAR, CSM_LIGHT_FAR)
+  const vp = new Float32Array(16)
+  mat4Multiply(vp, projV, viewV)
+  return vp
+}
+
+// ── the boots ──
 
 async function bootWebGPU(canvas, seq) {
   const renderer = await createWebGpuRenderer({
     canvas,
-    clear: { color: [0.06, 0.07, 0.1, 1], depth: 1 },
+    clear: { color: [...BG, 1], depth: 1 },
     observeResize: false,
     drawRing: 4,
-    dpr: DPR_CAP, // the quality tier caps the canvas resolution (the compose/resolve fill)
+    dpr: DPR_CAP,
     onGpuError: (message) => { shell.log.error(`GPU: ${message}`) },
   })
   return wire(renderer, canvas, seq)
@@ -367,7 +608,7 @@ async function bootWebGPU(canvas, seq) {
 function bootWebGL2(canvas, seq) {
   const renderer = createWebGL2Renderer({
     canvas,
-    clear: { color: [0.06, 0.07, 0.1, 1], depth: 1 },
+    clear: { color: [...BG, 1], depth: 1 },
     observeResize: false,
     drawRing: 4,
     dpr: DPR_CAP,
@@ -377,174 +618,150 @@ function bootWebGL2(canvas, seq) {
 }
 
 function wire(renderer, canvas, seq) {
-  // THE PER-BOOT SNAPSHOT (227m): closure-local — the OLD renderer's frame
-  // callback keeps reading ITS OWN boot's tech until it dies, whatever the
-  // module TECH becomes at click-time (a module-level snapshot was rewritten
-  // by the next boot — the exact race it existed to kill; the CLICKS gate
-  // caught it live).
+  // THE PER-BOOT SNAPSHOT: the closure-local tech (the old renderer's frame
+  // callback reads ITS OWN boot's tech until it dies)
   const wireTech = TECH
   const wireTaa = TAA
-  const scene = buildScene()
+  const wireDebug = DEBUG_CASCADE
   const isWG = renderer.gpu !== undefined && renderer.gpu !== null
+  const scene = buildScene()
+  const nShadowMaps = wireTech === 'csm' ? 4 : 1
+  const csm = wireTech === 'csm' ? makeCSMState() : null
+  const plainVP = wireTech === 'csm' ? null : plainLightVP()
 
-  const shadowSurf = renderer.surface({
-    width: SHADOW_SIZE,
-    height: SHADOW_SIZE,
-    depth: true,
-    format: 'rgba16float',
-    color: [1, 1, 1, 1],
-  })
+  // THE SHADOW MAPS — rgba32float (the native depth-texture precision), the
+  // clear depth 1 (r187: depth clear 1, the compare step(z, depth))
+  const shadowSurfs = []
+  for (let i = 0; i < nShadowMaps; i++) {
+    shadowSurfs.push(renderer.surface({
+      width: SHADOW_SIZE,
+      height: SHADOW_SIZE,
+      depth: true,
+      format: 'rgba32float',
+      color: [1, 1, 1, 1],
+    }))
+  }
   const hdrSurf = renderer.surface({
     width: HDR_SIZE,
     height: HDR_SIZE,
     depth: true,
     format: 'rgba16float',
-    color: [0, 0, 0, 1],
+    // the scene background (the example's scene.background) — the clear
+    // color IS the sky: the compose encodes it straight to #454e61
+    color: [BG[0], BG[1], BG[2], 1],
   })
-  // the VSM tech: the blur ping-pong (mean, mean²) surfaces
-  let blurA = null, blurB = null
-  if (TECH === 'vsm') {
-    blurA = renderer.surface({ width: SHADOW_SIZE, height: SHADOW_SIZE, format: 'rgba16float', color: [1, 1, 1, 1] })
-    blurB = renderer.surface({ width: SHADOW_SIZE, height: SHADOW_SIZE, format: 'rgba16float', color: [1, 1, 1, 1] })
+  // the VSM moment chain (vsm.glsl): depth → mapPass (vertical) → blurred
+  // (horizontal); the mesh samples blurred .rg = (mean, std)
+  let mapPass = null, blurredSurf = null
+  if (wireTech === 'vsm') {
+    mapPass = renderer.surface({ width: SHADOW_SIZE, height: SHADOW_SIZE, format: 'rgba32float', color: [1, 1, 1, 1] })
+    blurredSurf = renderer.surface({ width: SHADOW_SIZE, height: SHADOW_SIZE, format: 'rgba32float', color: [1, 1, 1, 1] })
   }
   // the TAA overlay: the resolve ping-pong history
   let resA = null, resB = null
-  if (TAA) {
+  if (wireTaa) {
     resA = renderer.surface({ width: HDR_SIZE, height: HDR_SIZE, format: 'rgba16float', color: [0, 0, 0, 1] })
     resB = renderer.surface({ width: HDR_SIZE, height: HDR_SIZE, format: 'rgba16float', color: [0, 0, 0, 1] })
   }
-  shell.log.info(`surfaces: shadow rgba16float ${SHADOW_SIZE}²${TECH === 'vsm' ? ' · blur ×2' : ''} · HDR rgba16float ${HDR_SIZE}²${TAA ? ' · resolve ×2' : ''} → ACES → canvas`)
+  shell.log.info(`surfaces: shadow rgba32float 1024² ×${nShadowMaps}${wireTech === 'vsm' ? ' · vsm blur ×2' : ''} · HDR rgba16float ${HDR_SIZE}²${wireTaa ? ' · resolve ×2' : ''} → sRGB → canvas`)
 
-  // THE LIGHTFRAME ABI over the shared FrequencyArena — the writers land in
-  // the frame zone, the uniform resolvers read the same slots back.
   const freq = createFrequencyArena()
-  const sun = createLightFrame(freq, 'sun')
-  sun.setColor(1.0, 0.92, 0.75, 0.3)
-  sun.setParams(1 / SHADOW_SIZE, 0.0015, 1, 1.2)
-  const lightDirOut = new Float32Array(4)
-  const lightColOut = new Float32Array(4)
-  const lightMvpOut = new Float32Array(16)
-  const lightVP = new Float32Array(16)
-
   const attrs = { position: { data: scene.positions, size: 3 }, normal: { data: scene.normals, size: 3 }, acolor: { data: scene.colors, size: 3 } }
-  const csmGeo = TECH === 'csm' ? buildSceneCsm(scene) : null
-  // u_mode: x = the slope-bias factor (SMALL — the front-face cull owns
-  // the acne; a fat slope term lifts the compare threshold at the silhouette
-  // and lights the receiver's shadow edge: the base lit-line), y = the LIVE
-  // filter texel (radii in texels → world-constant across tiers), z = the
-  // constant depth bias, w = the pcf radius
-  const modeVec = new Float32Array([0.3, 1 / SHADOW_SIZE, 0.0002, 0.5])
-  // u_mode2: x = the normal-offset scale (HALF a shadow-map texel — the
-  // Evergine texel rule; the lift must not slide the ground's lookup past
-  // the silhouette at the box bases: the base lit-line's other half),
-  // y = the cascade debug tint
-  const mode2Vec = new Float32Array([1.4 * (32 / SHADOW_SIZE), DEBUG_CASCADE ? 1 : 0, 0, 0])
-  // u_tech: x = the mode id, y = the light world diameter (the PCSS),
-  // z = the VSM variance epsilon, w = the max penumbra texels
-  const techVec = new Float32Array([TECH_ID[TECH], 0.28, 3e-5, 14])
-  // u_csmInfo: x/y = the camera near/far (the linear view depth), z = the
-  // light ortho extent (the PCSS uv scale), w = the WG y-flip flag
-  const csmInfoVec = new Float32Array([0.1, 100, 32, isWG ? 1 : 0])
-  const csmMats = [new Float32Array(16), new Float32Array(16), new Float32Array(16)]
-  for (const m of csmMats) mat4Identity(m)
-  // the TAA uniforms
-  const taVec = new Float32Array([0, 0.1, 100, isWG ? 1 : 0])
+
+  // THE SHADOW ENCODERS — one per map; the cull is the r187 shadowSide
+  // rule: FrontSide materials render BACK faces (cull front) for
+  // Basic/PCF/CSM, the material side (cull back) for VSM
+  const encoderCull = wireTech === 'vsm' ? 'back' : 'front'
+  const encoderShaders = isWG ? { wgsl: shadowDepthWGSL() } : { glsl: shadowDepthShadersGL() }
+  const encoders = []
+  const encoderCaptures = []
+  for (let i = 0; i < nShadowMaps; i++) {
+    const cmd = renderer.command({
+      shader: encoderShaders,
+      attributes: { position: { data: scene.positions, size: 3 } },
+      uniforms: { u_mvp: () => (wireTech === 'csm' ? csm.matrices[i] : plainVP) },
+      pipeline: { raster: { cull: encoderCull } },
+      count: scene.vertexCount,
+    })
+    encoders.push(cmd)
+    encoderCaptures.push(shadowSurfs[i].capture(cmd))
+  }
+
+  // THE LIGHT UNIFORMS — the example's lights, the linear colors
+  const lightDirVec = new Float32Array([TO_LIGHT[0], TO_LIGHT[1], TO_LIGHT[2], 0])
+  const sunColVec = new Float32Array([SUN_INTENSITY, SUN_INTENSITY, SUN_INTENSITY, SHADOW_BIAS])
+  const fillColVec = new Float32Array([FILL_COLOR[0], FILL_COLOR[1], FILL_COLOR[2], 0])
+  const fillDirVec = new Float32Array([TO_LIGHT[0], TO_LIGHT[1], TO_LIGHT[2], 0])
+  const ambientVec = new Float32Array([AMBIENT, AMBIENT, AMBIENT, Math.min(CAM_FAR, CSM_MAX_FAR) - CAM_NEAR])
+  const infoVec = new Float32Array([TECH_ID[wireTech], SHADOW_RADIUS, SHADOW_SIZE, wireDebug ? 1 : 0])
+  const specVec = new Float32Array([SPECULAR[0], SPECULAR[1], SPECULAR[2], 0])
+  const camPosVec = new Float32Array([INIT_EYE[0], INIT_EYE[1], INIT_EYE[2], SHININESS])
+  const cascAVec = wireTech === 'csm' ? csm.breakVecs[0] : new Float32Array([0, 0, 0, 0])
+  const cascBVec = wireTech === 'csm' ? csm.breakVecs[1] : new Float32Array([0, 0, 0, 0])
+
+  const view = new Float32Array(16)
+  const proj = new Float32Array(16)
+  const vp = new Float32Array(16)
+
+  // THE MESH COMMAND — the WG struct order MUST match the key order below
+  const meshTex = wireTech === 'csm'
+    ? { t_s0: { textureId: shadowSurfs[0].texture.textureId }, t_s1: { textureId: shadowSurfs[1].texture.textureId }, t_s2: { textureId: shadowSurfs[2].texture.textureId }, t_s3: { textureId: shadowSurfs[3].texture.textureId } }
+    : { t_s0: { textureId: (wireTech === 'vsm' ? blurredSurf : shadowSurfs[0]).texture.textureId } }
+  const meshCmd = renderer.command({
+    shader: isWG ? { wgsl: meshShadersWG() } : { glsl: meshShadersGL() },
+    attributes: attrs,
+    uniforms: {
+      u_mvp: (p) => p.mvp,
+      u_view: () => view,
+      u_s0: () => (wireTech === 'csm' ? csm.matrices[0] : plainVP),
+      u_s1: () => (wireTech === 'csm' ? csm.matrices[1] : plainVP),
+      u_s2: () => (wireTech === 'csm' ? csm.matrices[2] : plainVP),
+      u_s3: () => (wireTech === 'csm' ? csm.matrices[3] : plainVP),
+      u_lightDir: () => lightDirVec,
+      u_sunCol: () => sunColVec,
+      u_fillCol: () => fillColVec,
+      u_fillDir: () => fillDirVec,
+      u_ambient: () => ambientVec,
+      u_cascA: () => cascAVec,
+      u_cascB: () => cascBVec,
+      u_info: () => infoVec,
+      u_specular: () => specVec,
+      u_camPos: () => camPosVec,
+    },
+    textures: meshTex,
+    count: scene.vertexCount,
+  })
+  const meshCapture = hdrSurf.capture(meshCmd)
+
+  // THE VSM BLUR PASSES (vsm.glsl): vertical depth→mapPass, horizontal
+  // mapPass→blurred; the radius = shadowRadius = 1 pixel, 8 samples
+  let blurVCmd = null, blurHCmd = null
+  if (wireTech === 'vsm') {
+    const blurRes = new Float32Array([SHADOW_SIZE, SHADOW_SIZE, SHADOW_RADIUS, 0])
+    const mkBlur = isWG
+      ? (h) => blurWGSL()(h)
+      : (h) => blurShadersGL()(h)
+    blurVCmd = mapPass.pass(mkBlur(false), {
+      inputs: { u_src: { textureId: shadowSurfs[0].texture.textureId } },
+      uniforms: { u_dir: () => blurRes },
+    })
+    blurHCmd = blurredSurf.pass(mkBlur(true), {
+      inputs: { u_src: { textureId: mapPass.texture.textureId } },
+      uniforms: { u_dir: () => blurRes },
+    })
+  }
+
+  // THE TAA UNIFORMS
+  const taVec = new Float32Array([0, CAM_NEAR, CAM_FAR, isWG ? 1 : 0])
   const invVP = new Float32Array(16)
   const prevVP = new Float32Array(16)
   mat4Identity(prevVP)
   let frameIdx = 0
 
-  const readVec = (slot, out) => {
-    for (let i = 0; i < 4; i++) out[i] = freq.frame.readFloat(slot, i)
-    return out
-  }
-  const readMat = (slot, out) => {
-    for (let i = 0; i < 16; i++) out[i] = freq.frame.readFloat(slot, i)
-    return out
-  }
-
-  // the shadow depth encoder — one command, one record per frame
-  const shadowCmd = TECH === 'csm'
-    ? renderer.command({
-        shader: isWG ? { wgsl: shadowDepthCsmWGSL() } : { glsl: shadowDepthCsmShadersGL() },
-        attributes: { position: { data: csmGeo.positions, size: 3 }, cascade: { data: csmGeo.cascades, size: 1 } },
-        uniforms: { u_csm0: () => csmMats[0], u_csm1: () => csmMats[1], u_csm2: () => csmMats[2] },
-        pipeline: { raster: { cull: 'front' } },
-        count: csmGeo.count,
-      })
-    : renderer.command({
-        shader: isWG ? { wgsl: shadowDepthWGSL() } : { glsl: shadowDepthShadersGL() },
-        attributes: { position: { data: scene.positions, size: 3 } },
-        uniforms: { u_mvp: () => readMat(sun.shadowMat, lightMvpOut) },
-        // FRONT-FACE CULLING (the classic self-shadow cure; the MS
-        // DX-techarts caveat — the depth disparity at hard edges shrinks —
-        // is covered by the normal-offset + the slope bias doing the fine
-        // work)
-        pipeline: { raster: { cull: 'front' } },
-        count: scene.vertexCount,
-      })
-  // the forward-shaded mesh — the tech branches in the FS; the WG uniform
-  // struct order MUST match the key order below
-  const meshTexId = TECH === 'vsm' ? blurB.texture.textureId : shadowSurf.texture.textureId
-  const meshCmd = renderer.command({
-    shader: isWG ? { wgsl: meshShadersWG() } : { glsl: meshShadersGL() },
-    attributes: attrs,
-    uniforms: {
-      u_mvp: p => p.mvp,
-      u_shadowMat: () => readMat(sun.shadowMat, lightMvpOut),
-      u_lightDir: () => readVec(sun.dir, lightDirOut),
-      u_lightCol: () => readVec(sun.color, lightColOut),
-      u_mode: () => modeVec,
-      u_mode2: () => mode2Vec,
-      u_tech: () => techVec,
-      u_csmInfo: () => csmInfoVec,
-      u_csm0: () => csmMats[0],
-      u_csm1: () => csmMats[1],
-      u_csm2: () => csmMats[2],
-    },
-    textures: { u_shadowMap: { textureId: meshTexId } },
-    count: scene.vertexCount,
-  })
-  try {
-    const sm = (meshCmd).samplers ?? (meshCmd).state?.samplers ?? null
-    shell.log.info(`texids: shadow=${shadowSurf.texture.textureId} hdr=${hdrSurf.texture.textureId}${blurA ? ` blurA=${blurA.texture.textureId} blurB=${blurB.texture.textureId}` : ''}`)
-    shell.log.info(`mesh samplers=${JSON.stringify(sm?.map?.(s => ({ n: s.name, u: s.unit, t: s.textureId })) ?? sm)}`)
-  } catch (e) {
-    shell.log.info(`mesh samplers unreadable: ${e instanceof Error ? e.message : String(e)}`)
-  }
-  const shadowCapture = shadowSurf.capture(shadowCmd)
-  const meshCapture = hdrSurf.capture(meshCmd)
-
-  // the VSM blur passes: X then Y, ping-pong shadow → blurA → blurB
-  // the blur taps step 1.5 texels of the LIVE map (a ~13-texel kernel —
-  // the 227l 2.5-step ≈20-texel kernel rounded every corner and washed the
-  // shadows out); the Chebyshev exponent (shaders.js) restores the contrast
-  const dirX = new Float32Array([1, 0, 0.6, 0])
-  const dirY = new Float32Array([0, 1, 0.6, 0])
-  let blurXCmd = null, blurYCmd = null
-  if (TECH === 'vsm') {
-    const blurShader = isWG ? blurWGSL() : blurShadersGL()
-    // the kit's documented surface→surface chain: surface.pass() builds the
-    // fullscreen pass ALREADY bound to that surface's target (renderer.pass
-    // is canvas-bound — found live: the captures re-bound the canvas
-    // mid-command and the untouched targets stayed zero → ambient-black)
-    blurXCmd = blurA.pass(blurShader, {
-      inputs: { u_src: { textureId: shadowSurf.texture.textureId } },
-      uniforms: { u_dir: () => dirX },
-    })
-    blurYCmd = blurB.pass(blurShader, {
-      inputs: { u_src: { textureId: blurA.texture.textureId } },
-      uniforms: { u_dir: () => dirY },
-    })
-  }
-
-  const toneVec = new Float32Array([EXPOSURE, 0, 0, 0])
   const composeShader = isWG ? composeWGSL() : composeFS_GLSL()
-  // the TAA resolve passes (the ping-pong) + the two compose entries
   let resolveACmd = null, resolveBCmd = null, composeA = null, composeB = null, composeCmd = null
-  if (TAA) {
+  if (wireTaa) {
     const resolveShader = isWG ? resolveWGSL() : resolveShadersGL()
-    // surface.pass() — the resolve bound to its ping-pong target (see the VSM note)
     resolveACmd = resA.pass(resolveShader, {
       inputs: { u_hdr: { textureId: hdrSurf.texture.textureId }, u_hist: { textureId: resB.texture.textureId } },
       uniforms: { u_ta: () => taVec, u_invVP: () => invVP, u_prevVP: () => prevVP },
@@ -556,119 +773,65 @@ function wire(renderer, canvas, seq) {
     composeA = renderer.pass(composeShader, {
       clear: true,
       inputs: { u_hdr: { textureId: resA.texture.textureId } },
-      uniforms: { u_tone: () => toneVec },
     })
     composeB = renderer.pass(composeShader, {
       clear: true,
       inputs: { u_hdr: { textureId: resB.texture.textureId } },
-      uniforms: { u_tone: () => toneVec },
     })
   } else {
     composeCmd = renderer.pass(composeShader, {
       clear: true,
       inputs: { u_hdr: { textureId: hdrSurf.texture.textureId } },
-      uniforms: { u_tone: () => toneVec },
     })
   }
   if (isWG) {
-    // The WGSL conformance gate's input (scripts/scratch-227a.mjs compiles
-    // these standalone — the container's WG device compiles shaders even
-    // where present/readback dies). All the ACTIVE tech's variants.
-    const sources = { shadow: TECH === 'csm' ? shadowDepthCsmWGSL() : shadowDepthWGSL(), mesh: meshShadersWG(), compose: composeWGSL() }
-    if (TECH === 'vsm') sources.blur = blurWGSL()
-    if (TAA) sources.resolve = resolveWGSL()
+    // THE WGSL CONFORMANCE GATE'S INPUT (scripts/scratch-*.mjs compiles
+    // these standalone on the demo's own device)
+    const sources = { shadow: shadowDepthWGSL(), mesh: meshShadersWG(), compose: composeWGSL() }
+    if (wireTech === 'vsm') { sources.blurV = blurWGSL()(false); sources.blurH = blurWGSL()(true) }
+    if (wireTaa) sources.resolve = resolveWGSL()
     window.__runeShaderSources = sources
-    window.__runeDevice = renderer.gpu.device // the audit compiles on the demo's own device
+    window.__runeDevice = renderer.gpu.device
   }
 
-  const view = new Float32Array(16)
-  const proj = new Float32Array(16)
-  const vp = new Float32Array(16)
-  let time = 0
-  let shadowTick = 0
+  // THE BOOT-TIME CSM FIT (the example constructs CSM after controls.update()
+  // — the frustums are the initial camera's; refit on the aspect change)
+  let fitAspect = -1
+  function ensureFit(aspect) {
+    if (Math.abs(aspect - fitAspect) < 1e-6) return
+    fitAspect = aspect
+    if (wireTech !== 'csm') return
+    mat4Perspective(proj, CAM_FOV, aspect, CAM_NEAR, CAM_FAR)
+    csmUpdateFrustums(csm, proj)
+  }
 
   renderer.frame((ctx, record) => {
-    time += ctx.dt
-    // the sun arcs high enough for long readable shadows
-    // THE SHADOW THROTTLE (227p): the light state (the sun arc, the light
-    // VP, the cascades) and the shadow-map render are frozen 3 frames out
-    // of 4 — the sun at 0.06 rad/s steps 0.004 rad per refresh (invisible),
-    // the light-space grid re-rasterizes 4x less often: the crawl and the
-    // phone's frame budget both drop. The camera part stays per-frame.
-    const shadowFresh = shadowTick % 4 === 0
-    if (shadowFresh) {
-      // THE ARC IS QUANTIZED (227q): 0.004 rad steps in sync with the
-      // 4-frame throttle — the grid is bit-identical between refreshes
-      // (zero drift), the rate stays 0.06 rad/s.
-      const la = Math.round(time * 15) * 0.004
-      const dx = Math.cos(la) * 0.8
-      const dy = 0.85
-      const dz = Math.sin(la) * 0.8
-      sun.setDir(dx, dy, dz)
-      // the camera first: the CSM fit needs the eye + the aspect
-    const cy = Math.cos(pitch)
-    const sy = Math.sin(pitch)
-    const eye = [Math.cos(yaw) * radius * cy, 1.8 + radius * sy, Math.sin(yaw) * radius * cy]
-    mat4LookAt(view, eye[0], eye[1], eye[2], 0, 1.0, 0, 0, 1, 0)
-    mat4Perspective(proj, Math.PI / 4, ctx.aspect, 0.1, 100)
+    const eye = orbitEye()
+    camPosVec[0] = eye[0]; camPosVec[1] = eye[1]; camPosVec[2] = eye[2]
+    mat4LookAt(view, eye[0], eye[1], eye[2], TARGET[0], TARGET[1], TARGET[2], 0, 1, 0)
+    ensureFit(ctx.aspect)
+    mat4Perspective(proj, CAM_FOV, ctx.aspect, CAM_NEAR, CAM_FAR)
     mat4Multiply(vp, proj, view)
-
-      if (wireTech === 'csm') {
-        buildCascades(csmMats, dx, dy, dz, eye, ctx.aspect)
-      } else {
-        lightOrthoVP(lightVP, -dx, -dy, -dz, 0, 1, 0, 16, 0.5, 45)
-        sun.setShadowMat(lightVP)
-      }
-    }
-    // THE FILTER TEXEL IS PER-TECHNIQUE (227n): the plain maps span the
-    // whole atlas — texel 1/SHADOW_SIZE; the CSM suv spans ONE QUADRANT —
-    // texel 2/SHADOW_SIZE. The 227m single live texel left the CSM kernel
-    // sub-texel (0.75 quadrant texels): the far cascade's crawl/blur.
-    modeVec[1] = (wireTech === 'csm' ? 2 : 1) / SHADOW_SIZE
-
-    if (globalThis.__loggedMvp !== true) {
-      globalThis.__loggedMvp = true
-      shell.log.info('lightVP[0..7]=' + Array.from(lightVP.slice(0, 8)).map(v => v.toFixed(3)).join(','))
-    }
-
+    // THE PER-FRAME LIGHT FIT (CSM.update): the texel-snapped centers
+    if (wireTech === 'csm') csmUpdate(csm, view)
     if (wireTaa) {
-      // THE VSM+TAA BLUR (227m): the TAA branch never recorded the blur
-      // passes — the mesh sampled a never-written blurB (WG zero-black) and
-      // the Chebyshev test shadowed the whole map footprint: the field's
-      // "один здоровый темный квад, вращается". The blur feeds the resolve
-      // history too, so it must run every frame regardless of the branch.
+      // the blend ramps over the first frames (the demo's own overlay)
       taVec[0] = Math.min(0.9, frameIdx * 0.06)
       mat4Invert(invVP, vp)
       const even = frameIdx % 2 === 0
-      if (shadowFresh) {
-        record(shadowCapture)
-        if (wireTech === 'vsm') {
-          record(blurXCmd)
-          record(blurYCmd)
-        }
-      }
+      for (const cap of encoderCaptures) record(cap)
+      if (wireTech === 'vsm') { record(blurVCmd); record(blurHCmd) }
       record(meshCapture, { mvp: vp })
       record(even ? resolveACmd : resolveBCmd)
       record(even ? composeA : composeB)
-      // the next frame's resolve reprojects against THIS frame's camera
       prevVP.set(vp)
       frameIdx++
-    } else if (wireTech === 'vsm') {
-      if (shadowFresh) {
-        record(shadowCapture)
-        record(blurXCmd)
-        record(blurYCmd)
-      }
-      record(meshCapture, { mvp: vp })
-      record(composeCmd)
     } else {
-      if (shadowFresh) {
-        record(shadowCapture)
-      }
+      for (const cap of encoderCaptures) record(cap)
+      if (wireTech === 'vsm') { record(blurVCmd); record(blurHCmd) }
       record(meshCapture, { mvp: vp })
       record(composeCmd)
     }
-    shadowTick++
   })
 
   const handle = renderer.start()
@@ -678,43 +841,33 @@ function wire(renderer, canvas, seq) {
   setTimeout(() => {
     void (async () => {
       try {
-        const sh = await shadowSurf.read()
         const hd = await hdrSurf.read()
         const at = (d, x, y) => {
           const i = (y * d.width + x) * 4
           return [d.data[i], d.data[i + 1], d.data[i + 2]]
         }
-        const p = {
-          shadowCenter: at(sh, sh.width >> 1, sh.height >> 1),
-          shadowCorner: at(sh, Math.max(1, sh.width >> 4), Math.max(1, sh.height >> 4)),
-          hdrCenter: at(hd, hd.width >> 1, hd.height >> 1),
+        const p = { hdrCenter: at(hd, hd.width >> 1, hd.height >> 1) }
+        try {
+          const sh = await shadowSurfs[0].read()
+          p.shadowCenter = at(sh, sh.width >> 1, sh.height >> 1)
+        } catch { /* the f32 readback is not portable — the screenshots gate */ }
+        if (wireTech === 'csm') {
+          // THE CSM DIAGNOSIS: the cascade-0 matrix + the CPU projection of
+          // a box corner and the target-region floor point through it
+          const proj = (m, x, y, z) => {
+            const w = m[3] * x + m[7] * y + m[11] * z + m[15]
+            return [(m[0] * x + m[4] * y + m[8] * z + m[12]) / w, (m[1] * x + m[5] * y + m[9] * z + m[13]) / w, (m[2] * x + m[6] * y + m[10] * z + m[14]) / w]
+          }
+          p.csm = {
+            breaks: csm.breaks.map((v) => +v.toFixed(4)),
+            ortho0: csm.ortho[0]?.map((v) => +v.toFixed(1)),
+            mat0: Array.from(csm.matrices[0]).map((v) => +v.toFixed(3)),
+            boxTopNdc: proj(csm.matrices[0], 0, 45, 30).map((v) => +v.toFixed(3)),
+            floorNdc: proj(csm.matrices[0], -100, 0, 0).map((v) => +v.toFixed(3)),
+          }
         }
         window.__runeProbe = p
         shell.log.info(`probe ${JSON.stringify(p)}`)
-        // the encoder's ground truth: 128² grayscale downsample of the map
-        const N = 128
-        const step = sh.width / N
-        const dump = new Uint8Array(N * N)
-        for (let y = 0; y < N; y++) {
-          const sy = Math.min(sh.height - 1, Math.round((y + 0.5) * step))
-          for (let x = 0; x < N; x++) {
-            const sx = Math.min(sh.width - 1, Math.round((x + 0.5) * step))
-            const i = (sy * sh.width + sx) * 4
-            dump[y * N + x] = sh.data[i] ?? 0
-          }
-        }
-        window.__runeShadowDump = { w: N, h: N, data: dump }
-        const dump2 = new Uint8Array(N * N)
-        for (let y = 0; y < N; y++) {
-          const sy = Math.min(hd.height - 1, Math.round((y + 0.5) * step))
-          for (let x = 0; x < N; x++) {
-            const sx = Math.min(hd.width - 1, Math.round((x + 0.5) * step))
-            const i = (sy * hd.width + sx) * 4
-            dump2[y * N + x] = hd.data[i] ?? 0
-          }
-        }
-        window.__runeHdrDump = { w: N, h: N, data: dump2 }
-        shell.log.info(`shadow dump ready ${N}²`)
       } catch (e) {
         shell.log.error(`probe failed: ${e instanceof Error ? e.message : String(e)}`)
       }
@@ -724,12 +877,12 @@ function wire(renderer, canvas, seq) {
   function stop() {
     handle.cancel()
     renderer.stop()
-    renderer.dispose() // the device + the pipelines die here — the boot-per-click leak fed the field's GPU storms
-    canvas.remove() // stormproof: a late rAF of the disposed renderer finds no live DOM canvas
-    shadowSurf.dispose()
+    renderer.dispose()
+    canvas.remove()
+    for (const s of shadowSurfs) s.dispose()
     hdrSurf.dispose()
-    if (blurA) blurA.dispose()
-    if (blurB) blurB.dispose()
+    if (mapPass) mapPass.dispose()
+    if (blurredSurf) blurredSurf.dispose()
     if (resA) resA.dispose()
     if (resB) resB.dispose()
   }
@@ -740,26 +893,26 @@ function wire(renderer, canvas, seq) {
 
 function attachPointer(canvas) {
   canvas.style.touchAction = 'none'
-  const down = e => {
+  const down = (e) => {
     dragging = true
     lastX = e.clientX
     lastY = e.clientY
     canvas.setPointerCapture?.(e.pointerId)
   }
-  const move = e => {
+  const move = (e) => {
     if (!dragging) return
     yaw -= (e.clientX - lastX) * 0.006
-    pitch = Math.min(1.35, Math.max(0.1, pitch + (e.clientY - lastY) * 0.005))
+    pitch = Math.min(Math.PI / 2 - 0.02, Math.max(0.02, pitch + (e.clientY - lastY) * 0.005))
     lastX = e.clientX
     lastY = e.clientY
   }
-  const up = e => {
+  const up = (e) => {
     dragging = false
     canvas.releasePointerCapture?.(e.pointerId)
   }
-  const wheel = e => {
+  const wheel = (e) => {
     e.preventDefault()
-    radius = Math.min(34, Math.max(6, radius + e.deltaY * 0.02))
+    dist = Math.min(1500, Math.max(10, dist * (e.deltaY > 0 ? 1.05 : 0.95)))
   }
   canvas.addEventListener('pointerdown', down)
   canvas.addEventListener('pointermove', move)
