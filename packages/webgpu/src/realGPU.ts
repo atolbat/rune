@@ -1338,6 +1338,17 @@ export async function createRealGPU(
         return
       }
       const variant = first.filterable ? 'float' : 'unfilterable-float'
+      // Task 228d — THE ARRAY BINDINGS MUST RIDE THE FLUSH LAYOUT. buildPipeline
+      // puts viewDimension '2d-array' on the WGSL-declared texture_2d_array
+      // bindings (the record's textureArrayBindings), but this bind-group
+      // layout was built with the '2d' default — the first bind of an array
+      // texture's sampling view failed CreateBindGroup validation
+      // (demo/shadows field storm: entries[1] "expected e2D, got e2DArray",
+      // every tech, WebGPU only — the recordingGPU mock never reaches this
+      // flush, so only a descriptor-level test can pin it). The flush layout
+      // must mirror the pipeline's group-1 entries exactly — structurally
+      // equal layouts are pipeline-compatible (the group-0 law).
+      const arrayBindings = record !== undefined ? (record.textureArrayBindings ?? []) : []
       const entries: GPUBindGroupEntry[] = [{ binding: 0, resource: first.sampler }]
       for (let slot = 0; slot < count; slot++) {
         const id = pendingTextureIds[Math.min(slot, pendingTextureIds.length - 1)]
@@ -1354,7 +1365,10 @@ export async function createRealGPU(
           ...bindings.map((binding): GPUBindGroupLayoutEntry => ({
             binding,
             visibility: GPUShaderStage.FRAGMENT,
-            texture: { sampleType: variant },
+            texture: {
+              sampleType: variant,
+              ...(arrayBindings.includes(binding) ? { viewDimension: '2d-array' as GPUTextureViewDimension } : {}),
+            },
           })),
         ],
       })

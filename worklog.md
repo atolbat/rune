@@ -3033,3 +3033,52 @@ asks.
    feature system would be dead code, parked again with this note. Audio
    — no shadows/audio connection exists; implementing a subsystem nobody
    asked a spec for is dead code; parked.
+
+## Task 228d — THE FLUSH LAYOUT CARRIES THE ARRAY VIEW DIMENSION (the field storm)
+
+The phone field log (Chrome 156, Android, `?tech=basic&taa=0` first, then
+every tech in the ladder): boot → `Dimension
+(TextureViewDimension::e2DArray) of [TextureView …] doesn't match the
+expected dimension (TextureViewDimension::e2D)` at CreateBindGroup →
+Invalid BindGroup → Invalid CommandBuffer → «detected 3 GPU errors —
+rendering stopped (storm pause)». ALL FOUR techs, the ×1 and the ×4
+arrays alike — the storm rode every boot.
+
+ROOT CAUSE: Task 228c taught buildPipeline to put viewDimension
+'2d-array' on the WGSL-declared texture_2d_array bindings (the record's
+`textureArrayBindings`), but flushTextureBindGroup built the BIND GROUP's
+own group-1 layout with the '2d' default — the first bind of an array
+texture's sampling view (the '2d-array' view realGPU stores since 228c)
+failed the layout validation. The pipeline layout and the bind-group
+layout disagreed on ONE field, on every array-sampling pass (the mesh on
+all techs; the VSM blur pair additionally).
+
+WHY THE GATES MISSED IT (the honest three): (1) the recordingGPU mock
+never reaches the real flush — the facade vocabulary stops at
+bindTexture/draw, the mock's bindTexture just logs; (2) the container's
+Chromium (Playwright 1.57) does NOT enforce the dimension rule — verified
+honestly: the fix stashed, the dist rebuilt, the WG legs boot CLEAN here
+— while the phone's Chrome 156 storms; (3) the in-container WG screenshots
+are unavailable (the documented present-death).
+
+THE FIX (packages/webgpu/src/realGPU.ts, one law): the flush layout
+mirrors the record's textureArrayBindings — structurally equal layouts
+are pipeline-compatible (the group-0 law), so the bind group and the
+pipeline agree per binding, and nothing changes for plain 2D bindings.
+
+THE GATE (packages/webgpu/tests/arrayBindGroupLayout.test.ts — the
+unfilterableBind descriptor-mock pattern): the mock device records every
+view's dimension and every bind-group/pipeline-layout descriptor; a local
+Dawn law (view dimension == the layout's viewDimension, '2d' when absent)
+runs over every created bind group. Four pins: THE FIELD STORM (a ×1 f32
+array + a texture_2d_array binding → '2d-array' on the flush layout, the
+view agrees, the pipeline's group-1 agrees); THE CSM SHAPE (two array
+bindings @1 @2, the ×4 array, entries [0,1,2]); THE 2D LAW (a plain
+texture_2d binding keeps the default — the fix does not leak); THE TEETH
+(the local law rejects the pre-fix shape). VERIFIED TEETH: the fix
+stashed → the two array pins FAIL with exactly the storm's message shape,
+restored → PASS.
+
+verify-228d.mjs (the WG boot/render smoke, the log-panel DOM read): all
+four techs boot on the container's SwiftShader WebGPU, frames tick, zero
+GPU/storm entries. 2260/2260 tests (4 new); tsc 0. Cache bust v=235.

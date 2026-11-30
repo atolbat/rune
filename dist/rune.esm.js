@@ -14870,6 +14870,7 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
         return;
       }
       const variant = first.filterable ? "float" : "unfilterable-float";
+      const arrayBindings = record !== undefined ? record.textureArrayBindings ?? [] : [];
       const entries = [{ binding: 0, resource: first.sampler }];
       for (let slot = 0;slot < count; slot++) {
         const id = pendingTextureIds[Math.min(slot, pendingTextureIds.length - 1)];
@@ -14886,7 +14887,10 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
           ...bindings.map((binding) => ({
             binding,
             visibility: GPUShaderStage.FRAGMENT,
-            texture: { sampleType: variant }
+            texture: {
+              sampleType: variant,
+              ...arrayBindings.includes(binding) ? { viewDimension: "2d-array" } : {}
+            }
           }))
         ]
       });
