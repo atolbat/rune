@@ -37,6 +37,8 @@ export function withJournal(gl: GLFacade, journal: Journal): GLFacade {
       return id
     },
     useProgram: id => gl.useProgram(id),
+    // Task 228c — textureInfo: a shape QUERY (no GL state, nothing to journal).
+    textureInfo: id => gl.textureInfo(id),
     createBuffer: (data, usage) => {
       const id = gl.createBuffer(data, usage)
       journal.record({ kind: 'createBuffer', id, data, usage })

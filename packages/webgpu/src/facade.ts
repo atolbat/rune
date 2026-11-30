@@ -148,8 +148,12 @@ export interface GPUFacade {
     width: number,
     height: number,
     format?: TextureFormat,
-    options?: { mipLevels?: number; maxAnisotropy?: number; wrap?: 'clamp' | 'repeat' },
+    options?: { mipLevels?: number; maxAnisotropy?: number; wrap?: 'clamp' | 'repeat'; layers?: number },
   ): number
+  /** Task 228c — the texture's shape for the layer-surface validation:
+   *  { width, height, format (the GPU storage string), layers }. The
+   *  facade resolves its canonical id before comparing. */
+  textureInfo(textureId: number): { width: number; height: number; format: string; layers: number }
   texSubImage2D(textureId: number, x: number, y: number, width: number, height: number, bytes: Uint8Array): void
   /** Atomic upload from bitmap/canvas/video into mip 0 — a single
    *  copyExternalImageToTexture call.
@@ -402,6 +406,10 @@ export interface GPUFacade {
      *  attachment-0 texture stays the first argument (the compatibility
      *  path — undefined = the classic single-target). */
     extraColorTextureIds?: readonly number[],
+    /** Task 228c — THE LAYER TARGET: attach the color attachment to ONE
+     *  layer of an array texture (a per-layer '2d' view). Refused loudly
+     *  with MSAA and with MRT extras. */
+    layer?: number,
   ): number
   /** Task 227 — the SAMPLE-COUNT HONESTY: the sample counts this backend's
    *  spec vocabulary admits for render targets. WebGPU is a spec law, not

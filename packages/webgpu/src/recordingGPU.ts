@@ -10,6 +10,8 @@ export interface RecordingGPU {
 export function createRecordingGPU(): RecordingGPU {
   const calls: string[] = []
   let nextTextureId = 1
+  // Task 228c — the created textures' shapes (textureInfo's source).
+  const textureShapes = new Map<number, { width: number; height: number; format: string; layers: number }>()
   let nextTargetId = 1
   let nextTextureViewId = 1_000_000
   let currentTarget = 0
@@ -35,7 +37,21 @@ export function createRecordingGPU(): RecordingGPU {
       if (aniso !== undefined) parts.push(`aniso=${aniso}`)
       const optSuffix = parts.length > 0 ? `,${parts.join(',')}` : ''
       calls.push(`createTexture(${width},${height}${fmtSuffix}${optSuffix})`)
+      // Task 228c — the shape record for textureInfo (layers matter for
+      // the layer-surface validation).
+      textureShapes.set(nextTextureId, {
+        width,
+        height,
+        format: format ?? 'rgba8unorm',
+        layers: options?.layers ?? 0,
+      })
       return nextTextureId++
+    },
+    // Task 228c — textureInfo: the recorded shape.
+    textureInfo: (textureId) => {
+      const shape = textureShapes.get(textureId)
+      if (shape === undefined) throw new Error(`rune: textureInfo — texture ${textureId} not found`)
+      return shape
     },
     texSubImage2D: (textureId, x, y, width, height) =>
       calls.push(`texSubImage2D(${textureId},${x},${y},${width},${height})`),

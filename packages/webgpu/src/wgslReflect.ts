@@ -176,7 +176,10 @@ function scanAttributes(wgsl: string): WgslAttributeInfo[] {
 
 function scanTextures(wgsl: string): WgslTextureInfo[] {
   const found: WgslTextureInfo[] = []
-  for (const match of wgsl.matchAll(/@group\(1\)[^\n;]*var\s+(\w+)\s*:\s*(texture_2d<f32>|sampler)/g)) {
+  // Task 228c — texture_2d_array<f32> rides the SAME layout path as
+  // texture_2d<f32> (sampleType 'unfilterable-float'/'float' by the
+  // texture record's filterable) — only the view dimension differs.
+  for (const match of wgsl.matchAll(/@group\(1\)[^\n;]*var\s+(\w+)\s*:\s*(texture_2d<f32>|texture_2d_array<f32>|sampler)/g)) {
     // The DECLARED @binding(N), extracted from the same declaration segment
     // (the attribute order inside one var statement is free in WGSL).
     const bMatch = /@binding\((\d+)\)/.exec(match[0])

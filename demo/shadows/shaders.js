@@ -148,10 +148,13 @@ uniform mat4 u_s0;
 uniform mat4 u_s1;
 uniform mat4 u_s2;
 uniform mat4 u_s3;
-uniform sampler2D t_s0;
-uniform sampler2D t_s1;
-uniform sampler2D t_s2;
-uniform sampler2D t_s3;
+// Task 228c — THE TEXTURE ARRAY: the cascade maps are ONE array texture;
+// the mesh binds it once and picks the layer in-shader (the plain techs
+// ride layer 0). t_vsm — the VSM moment chain (a plain 2D texture: the
+// blur passes read/write 2D surfaces).
+precision highp sampler2DArray;
+uniform sampler2DArray t_s0;
+uniform sampler2DArray t_vsm;
 in vec3 v_normal;
 in vec3 v_albedo;
 in vec3 v_world;
@@ -165,15 +168,15 @@ ${GL_PCF_COMMON}
 // THE HARDWARE COMPARE, BY HAND (the r187 PCF rides the depth texture's
 // linear-filtered comparison: 4 texel compares, the verdicts bilerped by
 // the fractional position — this is that math on the f32 color map).
-float compareBilinear(sampler2D map, vec2 uv, float z, vec2 mapSize) {
+float compareBilinear(sampler2DArray map, float layer, vec2 uv, float z, vec2 mapSize) {
   vec2 st = uv * mapSize - 0.5;
   vec2 base = floor(st);
   vec2 f = st - base;
   vec2 t = 1.0 / mapSize;
-  float c00 = step(z, texture(map, (base + vec2(0.5, 0.5)) * t).r);
-  float c10 = step(z, texture(map, (base + vec2(1.5, 0.5)) * t).r);
-  float c01 = step(z, texture(map, (base + vec2(0.5, 1.5)) * t).r);
-  float c11 = step(z, texture(map, (base + vec2(1.5, 1.5)) * t).r);
+  float c00 = step(z, texture(map, vec3((base + vec2(0.5, 0.5)) * t, layer)).r);
+  float c10 = step(z, texture(map, vec3((base + vec2(1.5, 0.5)) * t, layer)).r);
+  float c01 = step(z, texture(map, vec3((base + vec2(0.5, 1.5)) * t, layer)).r);
+  float c11 = step(z, texture(map, vec3((base + vec2(1.5, 1.5)) * t, layer)).r);
   return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 }
 vec2 shadowUV(vec3 s) {
@@ -181,7 +184,7 @@ vec2 shadowUV(vec3 s) {
 }
 // THE PCF (r187 exact): 5 Vogel taps of radius 1 texel, the IGN rotation,
 // each tap the filtered compare, the average.
-float getShadowPCF(sampler2D map, vec4 shadowCoord, float bias, float radius, vec2 mapSize) {
+float getShadowPCF(sampler2DArray map, float layer, vec4 shadowCoord, float bias, float radius, vec2 mapSize) {
   float shadow = 1.0;
   vec3 s = shadowCoord.xyz / shadowCoord.w;
   vec2 uv = shadowUV(s);
@@ -194,14 +197,14 @@ float getShadowPCF(sampler2D map, vec4 shadowCoord, float bias, float radius, ve
     float phi = interleavedGradientNoise(gl_FragCoord.xy) * 6.283185307179586;
     float acc = 0.0;
     for (int i = 0; i < 5; i++) {
-      acc += compareBilinear(map, uv + vogelDiskSample(i, 5, phi) * r, z, mapSize);
+      acc += compareBilinear(map, layer, uv + vogelDiskSample(i, 5, phi) * r, z, mapSize);
     }
     shadow = acc * 0.2;
   }
   return shadow;
 }
 // THE BASIC (r187 exact): the single nearest compare.
-float getShadowBasic(sampler2D map, vec4 shadowCoord, float bias) {
+float getShadowBasic(sampler2DArray map, float layer, vec4 shadowCoord, float bias) {
   float shadow = 1.0;
   vec3 s = shadowCoord.xyz / shadowCoord.w;
   vec2 uv = shadowUV(s);
@@ -209,13 +212,13 @@ float getShadowBasic(sampler2D map, vec4 shadowCoord, float bias) {
   bool inFrustum = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0;
   bool frustumTest = inFrustum && z <= 1.0;
   if (frustumTest) {
-    shadow = step(z, texture(map, uv).r);
+    shadow = step(z, texture(map, vec3(uv, layer)).r);
   }
   return shadow;
 }
 // THE VSM (r187 exact): the Chebyshev bound over the blurred moments with
 // the light-bleed remap.
-float getShadowVSM(sampler2D map, vec4 shadowCoord, float bias) {
+float getShadowVSM(sampler2DArray map, float layer, vec4 shadowCoord, float bias) {
   float shadow = 1.0;
   vec3 s = shadowCoord.xyz / shadowCoord.w;
   vec2 uv = shadowUV(s);
@@ -223,7 +226,7 @@ float getShadowVSM(sampler2D map, vec4 shadowCoord, float bias) {
   bool inFrustum = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0;
   bool frustumTest = inFrustum && z <= 1.0;
   if (frustumTest) {
-    vec2 distribution = texture(map, uv).rg;
+    vec2 distribution = texture(map, vec3(uv, layer)).rg;
     float mean = distribution.x;
     float variance = distribution.y * distribution.y;
     float hard_shadow = step(z, mean);
@@ -278,17 +281,14 @@ void main() {
     bool inRange = linearDepth >= cx && linearDepth < cy;
     vec4 sc = idx == 0 ? v_s0 : (idx == 1 ? v_s1 : (idx == 2 ? v_s2 : v_s3));
     if (inRange) {
-      if (idx == 0) sunShadow = getShadowPCF(t_s0, sc, u_sunCol.w, u_info.y, vec2(u_info.z));
-      else if (idx == 1) sunShadow = getShadowPCF(t_s1, sc, u_sunCol.w, u_info.y, vec2(u_info.z));
-      else if (idx == 2) sunShadow = getShadowPCF(t_s2, sc, u_sunCol.w, u_info.y, vec2(u_info.z));
-      else sunShadow = getShadowPCF(t_s3, sc, u_sunCol.w, u_info.y, vec2(u_info.z));
+      sunShadow = getShadowPCF(t_s0, float(idx), sc, u_sunCol.w, u_info.y, vec2(u_info.z));
     }
   } else if (techId == 2) {
-    sunShadow = getShadowVSM(t_s0, v_s0, u_sunCol.w);
+    sunShadow = getShadowVSM(t_vsm, 0.0, v_s0, u_sunCol.w);
   } else if (techId == 0) {
-    sunShadow = getShadowBasic(t_s0, v_s0, u_sunCol.w);
+    sunShadow = getShadowBasic(t_s0, 0.0, v_s0, u_sunCol.w);
   } else {
-    sunShadow = getShadowPCF(t_s0, v_s0, u_sunCol.w, u_info.y, vec2(u_info.z));
+    sunShadow = getShadowPCF(t_s0, 0.0, v_s0, u_sunCol.w, u_info.y, vec2(u_info.z));
   }
   reDirect(n, normalize(u_lightDir.xyz), u_sunCol.rgb * sunShadow, viewDir, albedo, diffuse, specular);
   // THE CASCADE DEBUG TINT (?debug=cascade)
@@ -328,11 +328,12 @@ export function meshShadersWG() {
   u_camPos: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> u: U;
+// Task 228c — the cascade maps are ONE array texture (the layer picked
+// in-shader; the plain techs ride layer 0); t_vsm — the blurred moment
+// chain (a plain 2D texture).
 @group(1) @binding(0) var s0samp: sampler;
-@group(1) @binding(1) var t_s0: texture_2d<f32>;
-@group(1) @binding(2) var t_s1: texture_2d<f32>;
-@group(1) @binding(3) var t_s2: texture_2d<f32>;
-@group(1) @binding(4) var t_s3: texture_2d<f32>;
+@group(1) @binding(1) var t_s0: texture_2d_array<f32>;
+@group(1) @binding(2) var t_vsm: texture_2d_array<f32>;
 
 // the fragment's framebuffer coords — the IGN input (the gl_FragCoord.xy twin)
 var<private> vinFrag: vec2<f32> = vec2<f32>(0.0);
@@ -382,18 +383,18 @@ fn vogelDiskSample(sampleIndex: i32, samplesCount: i32, phi: f32) -> vec2<f32> {
 fn shadowUV(s: vec3<f32>) -> vec2<f32> {
   return vec2<f32>((s.x + 1.0) * 0.5, (1.0 - s.y) * 0.5);
 }
-fn compareBilinear(map: texture_2d<f32>, samp: sampler, uv: vec2<f32>, z: f32, mapSize: vec2<f32>) -> f32 {
+fn compareBilinear(map: texture_2d_array<f32>, samp: sampler, layer: i32, uv: vec2<f32>, z: f32, mapSize: vec2<f32>) -> f32 {
   let st = uv * mapSize - vec2<f32>(0.5);
   let base = floor(st);
   let f = st - base;
   let t = vec2<f32>(1.0) / mapSize;
-  let c00 = step(z, textureSampleLevel(map, samp, (base + vec2<f32>(0.5, 0.5)) * t, 0.0).r);
-  let c10 = step(z, textureSampleLevel(map, samp, (base + vec2<f32>(1.5, 0.5)) * t, 0.0).r);
-  let c01 = step(z, textureSampleLevel(map, samp, (base + vec2<f32>(0.5, 1.5)) * t, 0.0).r);
-  let c11 = step(z, textureSampleLevel(map, samp, (base + vec2<f32>(1.5, 1.5)) * t, 0.0).r);
+  let c00 = step(z, textureSampleLevel(map, samp, (base + vec2<f32>(0.5, 0.5)) * t, layer, 0.0).r);
+  let c10 = step(z, textureSampleLevel(map, samp, (base + vec2<f32>(1.5, 0.5)) * t, layer, 0.0).r);
+  let c01 = step(z, textureSampleLevel(map, samp, (base + vec2<f32>(0.5, 1.5)) * t, layer, 0.0).r);
+  let c11 = step(z, textureSampleLevel(map, samp, (base + vec2<f32>(1.5, 1.5)) * t, layer, 0.0).r);
   return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 }
-fn getShadowPCF(map: texture_2d<f32>, samp: sampler, shadowCoord: vec4<f32>, bias: f32, radius: f32, mapSize: vec2<f32>) -> f32 {
+fn getShadowPCF(map: texture_2d_array<f32>, samp: sampler, layer: i32, shadowCoord: vec4<f32>, bias: f32, radius: f32, mapSize: vec2<f32>) -> f32 {
   var shadow = 1.0;
   let s = shadowCoord.xyz / shadowCoord.w;
   let uv = shadowUV(s);
@@ -406,13 +407,13 @@ fn getShadowPCF(map: texture_2d<f32>, samp: sampler, shadowCoord: vec4<f32>, bia
     let phi = interleavedGradientNoise(vinFrag.xy) * 6.283185307179586;
     var acc = 0.0;
     for (var i = 0; i < 5; i = i + 1) {
-      acc = acc + compareBilinear(map, samp, uv + vogelDiskSample(i, 5, phi) * r, z, mapSize);
+      acc = acc + compareBilinear(map, samp, layer, uv + vogelDiskSample(i, 5, phi) * r, z, mapSize);
     }
     shadow = acc * 0.2;
   }
   return shadow;
 }
-fn getShadowBasic(map: texture_2d<f32>, samp: sampler, shadowCoord: vec4<f32>, bias: f32) -> f32 {
+fn getShadowBasic(map: texture_2d_array<f32>, samp: sampler, layer: i32, shadowCoord: vec4<f32>, bias: f32) -> f32 {
   var shadow = 1.0;
   let s = shadowCoord.xyz / shadowCoord.w;
   let uv = shadowUV(s);
@@ -420,11 +421,11 @@ fn getShadowBasic(map: texture_2d<f32>, samp: sampler, shadowCoord: vec4<f32>, b
   let inFrustum = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0;
   let frustumTest = inFrustum && z <= 1.0;
   if (frustumTest) {
-    shadow = step(z, textureSampleLevel(map, samp, uv, 0.0).r);
+    shadow = step(z, textureSampleLevel(map, samp, uv, layer, 0.0).r);
   }
   return shadow;
 }
-fn getShadowVSM(map: texture_2d<f32>, samp: sampler, shadowCoord: vec4<f32>, bias: f32) -> f32 {
+fn getShadowVSM(map: texture_2d_array<f32>, samp: sampler, layer: i32, shadowCoord: vec4<f32>, bias: f32) -> f32 {
   var shadow = 1.0;
   let s = shadowCoord.xyz / shadowCoord.w;
   let uv = shadowUV(s);
@@ -432,7 +433,7 @@ fn getShadowVSM(map: texture_2d<f32>, samp: sampler, shadowCoord: vec4<f32>, bia
   let inFrustum = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0;
   let frustumTest = inFrustum && z <= 1.0;
   if (frustumTest) {
-    let distribution = textureSampleLevel(map, samp, uv, 0.0).rg;
+    let distribution = textureSampleLevel(map, samp, uv, layer, 0.0).rg;
     let mean = distribution.x;
     var variance = distribution.y * distribution.y;
     let hard_shadow = step(z, mean);
@@ -488,17 +489,14 @@ fn fsMain(vin: VSOut) -> @location(0) vec4<f32> {
     if (idx == 2) { sc = vin.s2; }
     if (inRange) {
       let ms = vec2<f32>(u.u_info.z);
-      if (idx == 0) { sunShadow = getShadowPCF(t_s0, s0samp, sc, u.u_sunCol.w, u.u_info.y, ms); }
-      else if (idx == 1) { sunShadow = getShadowPCF(t_s1, s0samp, sc, u.u_sunCol.w, u.u_info.y, ms); }
-      else if (idx == 2) { sunShadow = getShadowPCF(t_s2, s0samp, sc, u.u_sunCol.w, u.u_info.y, ms); }
-      else { sunShadow = getShadowPCF(t_s3, s0samp, sc, u.u_sunCol.w, u.u_info.y, ms); }
+      sunShadow = getShadowPCF(t_s0, s0samp, i32(idx), sc, u.u_sunCol.w, u.u_info.y, ms);
     }
   } else if (techId == 2) {
-    sunShadow = getShadowVSM(t_s0, s0samp, vin.s0, u.u_sunCol.w);
+    sunShadow = getShadowVSM(t_vsm, s0samp, 0, vin.s0, u.u_sunCol.w);
   } else if (techId == 0) {
-    sunShadow = getShadowBasic(t_s0, s0samp, vin.s0, u.u_sunCol.w);
+    sunShadow = getShadowBasic(t_s0, s0samp, 0, vin.s0, u.u_sunCol.w);
   } else {
-    sunShadow = getShadowPCF(t_s0, s0samp, vin.s0, u.u_sunCol.w, u.u_info.y, vec2<f32>(u.u_info.z));
+    sunShadow = getShadowPCF(t_s0, s0samp, 0, vin.s0, u.u_sunCol.w, u.u_info.y, vec2<f32>(u.u_info.z));
   }
   reDirect(n, normalize(u.u_lightDir.xyz), u.u_sunCol.rgb * sunShadow, viewDir, albedo, &diffuse, &specular);
   if (techId == 3 && u.u_info.w > 0.5) {
@@ -521,26 +519,30 @@ fn fsMain(vin: VSOut) -> @location(0) vec4<f32> {
 
 const VSM_TAP = (horizontal) => horizontal ? 'vec2(uvOffset, 0.0)' : 'vec2(0.0, uvOffset)'
 
+// Task 228c — the VSM chain rides TEXTURE ARRAYS end to end (the encoder
+// writes the shadow array; the blur reads arrays and writes 1-layer
+// arrays) — u_src is a sampler2DArray, the fetch layer is the constant 0.
 const VSM_BODY_GL = (horizontal) => horizontal
-  ? `    vec2 distribution = texture(u_src, uvTap).rg;
+  ? `    vec2 distribution = texture(u_src, vec3(uvTap, 0.0)).rg;
     mean += distribution.x;
     squared_mean += distribution.y * distribution.y + distribution.x * distribution.x;`
-  : `    float depth = texture(u_src, uvTap).r;
+  : `    float depth = texture(u_src, vec3(uvTap, 0.0)).r;
     mean += depth;
     squared_mean += depth * depth;`
 
 const VSM_BODY_WG = (horizontal) => horizontal
-  ? `    let distribution = textureSampleLevel(u_src, srcSamp, uvTap, 0.0).rg;
+  ? `    let distribution = textureSampleLevel(u_src, srcSamp, uvTap, 0, 0.0).rg;
     mean = mean + distribution.x;
     squared_mean = squared_mean + distribution.y * distribution.y + distribution.x * distribution.x;`
-  : `    let depth = textureSampleLevel(u_src, srcSamp, uvTap, 0.0).r;
+  : `    let depth = textureSampleLevel(u_src, srcSamp, uvTap, 0, 0.0).r;
     mean = mean + depth;
     squared_mean = squared_mean + depth * depth;`
 
 export function blurShadersGL() {
   return (horizontal) => `#version 300 es
 precision highp float;
-uniform sampler2D u_src;
+precision highp sampler2DArray;
+uniform sampler2DArray u_src;
 uniform vec4 u_dir; // x/y = the resolution (pixels), z = the radius (pixels)
 in vec2 v_uv;
 out vec4 o;
@@ -564,7 +566,7 @@ ${VSM_BODY_GL(horizontal)}
 
 export function blurWGSL() {
   return (horizontal) => `@group(1) @binding(0) var srcSamp: sampler;
-@group(1) @binding(1) var u_src: texture_2d<f32>;
+@group(1) @binding(1) var u_src: texture_2d_array<f32>;
 struct U {
   u_dir: vec4<f32>,
 }

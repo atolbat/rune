@@ -29,7 +29,7 @@ import type { WebGpuRenderer, WebGpuRendererOptions, GpuFrameContext } from './w
 import type { CompiledCommand, GLImageSource } from '@rune/webgl2'
 import type { WgpuCommand, GPUImageSource, GPUFacade } from '@rune/webgpu'
 import { probeGPUCaps, makeGPUProbe, externalImageSize } from '@rune/webgpu'
-import type { TapeWriter, UploadScheduler, UploadSchedulerOptions, TransientPool, ReadableSignal, Journal, ResourceJournal, RestoreReport, WorkingSet, EvictionReport, ResidencyStats, TextureFormat, TransportClient, TransportFeedView } from '@rune/core'
+import type { TapeWriter, UploadScheduler, UploadSchedulerOptions, TransientPool, ReadableSignal, Journal, ResourceJournal, RestoreReport, WorkingSet, EvictionReport, ResidencyStats, TextureFormat, TransportClient, TransportFeedView , RendererStats } from '@rune/core'
 import { createCaps, createStatsCollector } from '@rune/core'
 import type { RendererFeed, RendererFeedOptions } from './rendererFeed.ts'
 import { glFormatFromTextureFormat } from './resourceSessionGL.ts'
@@ -101,6 +101,12 @@ export interface RendererOptions {
 
 /** The unified renderer: commands both backends. */
 export interface Renderer {
+  /** Task 228c — THE RENDERER.INFO (the three.js renderer.info parity):
+   *  the live per-frame stats — cpuMs, gpuMs (null without a timer
+   *  extension), memoryEstimate, drawCalls (the RECORDS of the last
+   *  frame — the skip's visibility: an idle shadows frame records 1-2),
+   *  frameCount. */
+  readonly info: RendererStats
   readonly size: ReadableSignal<readonly [number, number]>
   readonly aspect: ReadableSignal<number>
   readonly time: ReadableSignal<number>
@@ -237,6 +243,13 @@ export function createRenderer(options: RendererOptions): Renderer {
     get backend() { return decision?.chosen ?? null },
     get decision() { return decision },
     get caps() { return caps },
+    // Task 228c — the auto facade forwards the live stats (null-safe: the
+    // stats collector exists only after .start() boots a backend).
+    get info() {
+      const innerNow = inner
+      if (innerNow === null) throw new Error('rune: renderer.info requires .start()')
+      return (innerNow as WebGL2Renderer).info
+    },
     get transport() { return options.transport ?? null },
     // Task 169 — the multi-draw tier's live verdict (GL path: option AND
     // WEBGL_multi_draw; WG path: false — no multi-draw in core WebGPU).

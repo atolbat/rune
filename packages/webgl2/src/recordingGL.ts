@@ -3,7 +3,7 @@
 // Plus a raw state surface (enableDepthTest/depthFunc/…) — it is applied by the
 // state program (state/stateProgram.ts) in both execution modes.
 
-import type { GLFacade, GLImageSource } from './facade.ts'
+import type { GLFacade, GLImageSource, GLTextureFormat } from './facade.ts'
 import type { BlendEquation, BlendFactor, CullFace, DepthFunc, FrontFace } from './gl/facade.ts'
 import type { StateProgramGL } from './gl/shadow.ts'
 
@@ -19,6 +19,8 @@ export function createRecordingGL(): RecordingGL {
   let nextProgram = 1
   let nextBuffer = 1
   let nextTexture = 1
+  // Task 228c — the created textures' shapes (textureInfo's source).
+  const textureShapes = new Map<number, { width: number; height: number; format: GLTextureFormat; layers: number }>()
   let nextTarget = 1
   let nextTextureView = 1_000_000 // disjoint namespace with textureId (<1M)
   let nextTransformPass = 1 // Task 132 — the TF family's id space
@@ -82,7 +84,22 @@ export function createRecordingGL(): RecordingGL {
       } else {
         calls.push(`createTexture(${width},${height})`)
       }
+      // Task 228c — the shape record for textureInfo (the layer-surface
+      // validation reads it on this facade too).
+      textureShapes.set(nextTexture, {
+        width,
+        height,
+        format: options?.format ?? 'rgba8',
+        layers: options?.layers ?? 0,
+      })
       return nextTexture++
+    },
+    // Task 228c — textureInfo: the recorded shape (created with layers →
+    // the array texture's shape).
+    textureInfo: (textureId) => {
+      const shape = textureShapes.get(textureId)
+      if (shape === undefined) throw new Error(`rune: textureInfo — texture ${textureId} not found`)
+      return shape
     },
     texSubImage2D: (textureId, x, y, width, height) => calls.push(`texSubImage2D(${textureId},${x},${y},${width},${height})`),
     texImage2DFromSource: (textureId, source, options) => {

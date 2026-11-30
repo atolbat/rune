@@ -29,9 +29,9 @@
 //              (the shadow factor multiplies the light color BEFORE the
 //              irradiance, exactly three.js's directLight.color *= shadow);
 //   compose  — NoToneMapping: plain linear→sRGB, no ACES, no exposure.
-import { createWebGpuRenderer, createWebGL2Renderer } from '../../dist/rune.esm.js?v=233'
+import { createWebGpuRenderer, createWebGL2Renderer } from '../../dist/rune.esm.js?v=234'
 import { createFrequencyArena, mat4LookAt, mat4Multiply, mat4Perspective } from '../../dist/rune-kit.esm.js?v=233'
-import { cube } from '../../dist/rune.esm.js?v=233'
+import { cube } from '../../dist/rune.esm.js?v=234'
 import {
   shadowDepthShadersGL, shadowDepthWGSL,
   meshShadersGL, meshShadersWG,
@@ -633,7 +633,17 @@ function wire(renderer, canvas, seq) {
   const plainVP = wireTech === 'csm' ? null : plainLightVP()
 
   // THE SHADOW MAPS — rgba32float (the native depth-texture precision), the
-  // clear depth 1 (r187: depth clear 1, the compare step(z, depth))
+  // clear depth 1 (r187: depth clear 1, the compare step(z, depth)).
+  // Task 228c — THE TEXTURE ARRAY: ONE nShadowMaps-layer rgba32float
+  // texture; each cascade's surface attaches its layer, the mesh binds the
+  // array ONCE and picks the layer in-shader (the plain techs ride layer
+  // 0). The surfaces own their FBOs + depth, NOT the array texture.
+  const shadowArrHandle = isWG
+    ? null
+    : renderer.texture(SHADOW_SIZE, SHADOW_SIZE, { format: 'rgba32f', layers: nShadowMaps })
+  const shadowArrTex = isWG
+    ? renderer.gpu.createTexture(SHADOW_SIZE, SHADOW_SIZE, 'rgba32float', { layers: nShadowMaps })
+    : shadowArrHandle.textureId
   const shadowSurfs = []
   for (let i = 0; i < nShadowMaps; i++) {
     shadowSurfs.push(renderer.surface({
@@ -642,6 +652,8 @@ function wire(renderer, canvas, seq) {
       depth: true,
       format: 'rgba32float',
       color: [1, 1, 1, 1],
+      layerTexture: shadowArrTex,
+      layer: i,
     }))
   }
   const hdrSurf = renderer.surface({
@@ -656,9 +668,18 @@ function wire(renderer, canvas, seq) {
   // the VSM moment chain (vsm.glsl): depth → mapPass (vertical) → blurred
   // (horizontal); the mesh samples blurred .rg = (mean, std)
   let mapPass = null, blurredSurf = null
+  // Task 228c — the blur chain rides 1-LAYER ARRAYS too (the blur reads
+  // sampler2DArray) — each on its OWN texture (pass 2 samples mapPass
+  // while writing blurredSurf: one shared texture would be a feedback
+  // loop).
+  let mapArrHandle = null, blurArrHandle = null, mapArrId = 0, blurArrId = 0
   if (wireTech === 'vsm') {
-    mapPass = renderer.surface({ width: SHADOW_SIZE, height: SHADOW_SIZE, format: 'rgba32float', color: [1, 1, 1, 1] })
-    blurredSurf = renderer.surface({ width: SHADOW_SIZE, height: SHADOW_SIZE, format: 'rgba32float', color: [1, 1, 1, 1] })
+    mapArrHandle = isWG ? null : renderer.texture(SHADOW_SIZE, SHADOW_SIZE, { format: 'rgba32f', layers: 1 })
+    blurArrHandle = isWG ? null : renderer.texture(SHADOW_SIZE, SHADOW_SIZE, { format: 'rgba32f', layers: 1 })
+    mapArrId = isWG ? renderer.gpu.createTexture(SHADOW_SIZE, SHADOW_SIZE, 'rgba32float', { layers: 1 }) : mapArrHandle.textureId
+    blurArrId = isWG ? renderer.gpu.createTexture(SHADOW_SIZE, SHADOW_SIZE, 'rgba32float', { layers: 1 }) : blurArrHandle.textureId
+    mapPass = renderer.surface({ width: SHADOW_SIZE, height: SHADOW_SIZE, format: 'rgba32float', color: [1, 1, 1, 1], layerTexture: mapArrId, layer: 0 })
+    blurredSurf = renderer.surface({ width: SHADOW_SIZE, height: SHADOW_SIZE, format: 'rgba32float', color: [1, 1, 1, 1], layerTexture: blurArrId, layer: 0 })
   }
   // the TAA overlay: the resolve ping-pong history
   let resA = null, resB = null
@@ -666,7 +687,7 @@ function wire(renderer, canvas, seq) {
     resA = renderer.surface({ width: HDR_SIZE, height: HDR_SIZE, format: 'rgba16float', color: [0, 0, 0, 1] })
     resB = renderer.surface({ width: HDR_SIZE, height: HDR_SIZE, format: 'rgba16float', color: [0, 0, 0, 1] })
   }
-  shell.log.info(`surfaces: shadow rgba32float 1024² ×${nShadowMaps}${wireTech === 'vsm' ? ' · vsm blur ×2' : ''} · HDR rgba16float ${HDR_SIZE}²${wireTaa ? ' · resolve ×2' : ''} → sRGB → canvas`)
+  shell.log.info(`surfaces: shadow rgba32float ${SHADOW_SIZE}² array ×${nShadowMaps} layers${wireTech === 'vsm' ? ' · vsm blur ×2' : ''} · HDR rgba16float ${HDR_SIZE}²${wireTaa ? ' · resolve ×2' : ''} → sRGB → canvas`)
 
   const freq = createFrequencyArena()
   const attrs = { position: { data: scene.positions, size: 3 }, normal: { data: scene.normals, size: 3 }, acolor: { data: scene.colors, size: 3 } }
@@ -707,9 +728,19 @@ function wire(renderer, canvas, seq) {
   const vp = new Float32Array(16)
 
   // THE MESH COMMAND — the WG struct order MUST match the key order below
-  const meshTex = wireTech === 'csm'
-    ? { t_s0: { textureId: shadowSurfs[0].texture.textureId }, t_s1: { textureId: shadowSurfs[1].texture.textureId }, t_s2: { textureId: shadowSurfs[2].texture.textureId }, t_s3: { textureId: shadowSurfs[3].texture.textureId } }
-    : { t_s0: { textureId: (wireTech === 'vsm' ? blurredSurf : shadowSurfs[0]).texture.textureId } }
+  // Task 228c — the mesh binds the ARRAY once (t_s0); the VSM branch
+  // additionally samples the blurred 2D moment chain (t_vsm). The t_vsm
+  // declaration lives in EVERY boot's source (the branch is runtime-dead
+  // elsewhere) — an unfed sampler is an incomplete texture unit and kills
+  // the whole draw (the black canvas), so the non-VSM boots feed a 1×1
+  // stand-in.
+  // the dummy is a 1-LAYER array (t_vsm is a sampler2DArray in the mesh)
+  const vsmDummyHandle = isWG ? null : renderer.texture(1, 1, { format: 'rgba32f', layers: 1 })
+  const vsmDummyId = isWG ? renderer.gpu.createTexture(1, 1, 'rgba32float', { layers: 1 }) : vsmDummyHandle.textureId
+  const meshTex = {
+    t_s0: { textureId: shadowArrTex },
+    t_vsm: { textureId: wireTech === 'vsm' ? blurredSurf.texture.textureId : vsmDummyId },
+  }
   const meshCmd = renderer.command({
     shader: isWG ? { wgsl: meshShadersWG() } : { glsl: meshShadersGL() },
     attributes: attrs,
@@ -864,6 +895,13 @@ function wire(renderer, canvas, seq) {
       record(composeCmd)
     }
     sceneDirty = false
+    // Task 228c — THE RENDERER.INFO diagnostics (the three.js renderer.info
+    // parity): the skip's visibility — an idle frame records 1-2, a moving
+    // frame records the full pipeline (7 with CSM).
+    if ((frameIdx & 63) === 0) {
+      const st = renderer.info
+      shell.log.info(`info: frame ${st.frameCount}, records ${st.drawCalls}, cpu ${st.cpuMs.toFixed(1)}ms, gpu ${st.gpuMs === null ? 'n/a' : st.gpuMs.toFixed(1) + 'ms'}`)
+    }
   })
 
   const handle = renderer.start()
@@ -912,6 +950,17 @@ function wire(renderer, canvas, seq) {
     renderer.dispose()
     canvas.remove()
     for (const s of shadowSurfs) s.dispose()
+    // Task 228c — the layer surfaces do NOT own the array texture: the
+    // owner releases it exactly once (after the surfaces are gone).
+    if (isWG) renderer.gpu.deleteTexture(shadowArrTex)
+    else shadowArrHandle.dispose()
+    if (isWG) renderer.gpu.deleteTexture(vsmDummyId)
+    else vsmDummyHandle.dispose()
+    if (mapPass) {
+      mapPass.dispose(); blurredSurf.dispose()
+      if (isWG) { renderer.gpu.deleteTexture(mapArrId); renderer.gpu.deleteTexture(blurArrId) }
+      else { mapArrHandle.dispose(); blurArrHandle.dispose() }
+    }
     hdrSurf.dispose()
     if (mapPass) mapPass.dispose()
     if (blurredSurf) blurredSurf.dispose()

@@ -99,8 +99,11 @@ export interface GLFacade {
   createTexture(
     width: number,
     height: number,
-    options?: { mipLevels?: number; maxAnisotropy?: number; format?: GLTextureFormat; wrap?: 'clamp' | 'repeat' },
+    options?: { mipLevels?: number; maxAnisotropy?: number; format?: GLTextureFormat; wrap?: 'clamp' | 'repeat'; layers?: number },
   ): number
+  /** Task 228c — the texture's shape for the layer-surface validation:
+   *  { width, height, format, layers } (layers 0 = a plain 2D texture). */
+  textureInfo(textureId: number): { width: number; height: number; format: GLTextureFormat; layers: number }
   /** Task 67/132: `bytes` — a Uint8Array for rgba8 textures, or a
    *  Float32Array VIEW when the texture's storage format is rgba32f (the
    *  WebGL2 rule: the view's element type must match the upload `type` —
@@ -322,6 +325,11 @@ export interface GLFacade {
      *  drawBuffers over the full list; the MSAA twins resolve per
      *  attachment. Max 3 extras (4 attachments total). */
     extraColorTextureIds?: readonly number[],
+    /** Task 228c — THE LAYER TARGET: attach the color attachment to ONE
+     *  layer of an array texture via framebufferTextureLayer (undefined =
+     *  the classic 2D attach). Refused loudly with MSAA and with MRT
+     *  extras (the layer axis is attachment-0 only). */
+    layer?: number,
   ): number
   /** Task 227 — the SAMPLE-COUNT HONESTY: the sample counts this context's
    *  MAX_SAMPLES report grants (powers of two, 1 first). WebGL2 core

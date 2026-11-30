@@ -124,6 +124,8 @@ export function createResourceSessionGPU(raw: GPUFacade, journal: ResourceJourna
     // it after recovery).
     setCanvasClearColor: (color, depth) => raw.setCanvasClearColor(color, depth),
     supportedSampleCounts: () => raw.supportedSampleCounts(),
+    // Task 228c — textureInfo: a shape query, passthrough.
+    textureInfo: id => raw.textureInfo(id),
 
     createTexture: (width, height, format, options) => {
       const rawId = raw.createTexture(width, height, format, options)

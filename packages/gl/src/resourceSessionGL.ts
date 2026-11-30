@@ -152,6 +152,8 @@ export function createResourceSessionGL(raw: GLFacade, journal: ResourceJournal)
     createProgram: (vertex, fragment) => raw.createProgram(vertex, fragment),
     useProgram: programId => raw.useProgram(programId),
     supportedSampleCounts: () => raw.supportedSampleCounts(),
+    // Task 228c — textureInfo: a shape query, passthrough (no journal).
+    textureInfo: id => raw.textureInfo(id),
     createBuffer: (data, usage) => raw.createBuffer(data, usage),
     bindVertexBuffer: (bufferId, location, size, stride, byteOffset, divisor) => raw.bindVertexBuffer(bufferId, location, size, stride, byteOffset, divisor),
     // Task 140 — the diagnostic readback: a frame op, passthrough.

@@ -177,10 +177,18 @@ export function createRealGL(
   //   format: the storage format (Task 67 HDR) — the upload (format, type) pair
   //   is derived from it unless the caller passes explicit GLenums.
   const textureMeta = new Map<number, {
+    width: number
+    height: number
     mipLevels: number
     maxLoadedLevel: number
     maxAnisotropy: number
     format: GLTextureFormat
+    /** Task 228c — THE TEXTURE ARRAY: layers > 0 = a TEXTURE_2D_ARRAY
+     *  allocation (texStorage3D). Every target-choosing site (bindTexture,
+     *  the sampler parameters, the FBO attach via framebufferTextureLayer)
+     *  reads it; the upload family refuses it loudly (texSubImage3D is not
+     *  part of the contract yet). */
+    layers?: number
   }>()
   // Sub-mip views (Task 56): keyed by viewId (≥1M, a disjoint namespace with textureId).
   // The value is only mip-range metadata (baseMipLevel + maxMipLevel).
@@ -786,17 +794,35 @@ export function createRealGL(
   function createTexture(
     width: number,
     height: number,
-    options?: { mipLevels?: number; maxAnisotropy?: number; format?: GLTextureFormat; wrap?: 'clamp' | 'repeat' },
+    options?: { mipLevels?: number; maxAnisotropy?: number; format?: GLTextureFormat; wrap?: 'clamp' | 'repeat'; layers?: number },
   ): number {
     const texture = gl.createTexture()
     invalidateUnitBinds()
-    gl.bindTexture(gl.TEXTURE_2D, texture)
+    // Task 228c — THE TEXTURE ARRAY: layers > 1 = TEXTURE_2D_ARRAY storage
+    // (texStorage3D, immutable). The whole creation path (the bind, every
+    // texParameter) runs on the array target — the per-unit sampler state
+    // (FILTER/WRAP) lives per texture object, so the values match the 2D
+    // path exactly; only the target differs.
+    const layers = options?.layers ?? 0
+    // layers > 0 = an array texture (a 1-LAYER array is legal — the plain
+    // techs' single cascade map rides the same array path).
+    const isArray = layers > 0
+    const T = isArray ? gl.TEXTURE_2D_ARRAY : gl.TEXTURE_2D
+    gl.bindTexture(T, texture)
     const mipLevels = options?.mipLevels ?? 1
     // Task 67 HDR: the storage format — the allocation internalFormat and
     // the (format, type) of all subsequent uploads come from it (see formatInfo).
     const format = options?.format ?? 'rgba8'
     const fi = formatInfo(format)
-    if (mipLevels > 1) {
+    if (isArray) {
+      // Immutable storage on the array target: texStorage3D(target, levels,
+      // internalFormat, w, h, layers). The sampler state (FILTER/WRAP/
+      // MAX_LEVEL) is per-texture-object — identical values to the 2D path.
+      gl.texStorage3D(T, mipLevels, fi.internalFormat, width, height, layers)
+      gl.texParameteri(T, gl.TEXTURE_MIN_FILTER, minFilter(format, mipLevels))
+      gl.texParameteri(T, gl.TEXTURE_MAG_FILTER, magFilter(format))
+      gl.texParameteri(T, gl.TEXTURE_MAX_LEVEL, 0)
+    } else if (mipLevels > 1) {
       // Immutable storage: texStorage2D(target, levels, internalFormat, w, h).
       // Creates the mip chain in one call, fixing the size at all levels.
       // After texStorage2D you cannot call texImage2D with null for creation —
@@ -826,9 +852,11 @@ export function createRealGL(
     }
     // Task 223 — THE WRAP LAW: 'repeat' for tiling textures (the tree's
     // bark V-wraps); the default stays CLAMP_TO_EDGE (the historical shape)
+    // Task 228c — on an array texture the WRAP parameters ride the array
+    // target (per-texture-object state; T is TEXTURE_2D here otherwise).
     const wrapMode = options?.wrap === 'repeat' ? gl.REPEAT : gl.CLAMP_TO_EDGE
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrapMode)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrapMode)
+    gl.texParameteri(T, gl.TEXTURE_WRAP_S, wrapMode)
+    gl.texParameteri(T, gl.TEXTURE_WRAP_T, wrapMode)
     // Anisotropic filtering — only for textures with a mip chain (mipLevels>1).
     // On non-mip textures anisotropy is useless (MIN_FILTER=LINEAR, no
     // cross-mip interpolation). caps.has('anisotropic')=true iff the extension
@@ -841,7 +869,7 @@ export function createRealGL(
     // for soft anisotropy (2x SSAA-equivalent), or maxAnisotropy: 1 to
     // disable it on a specific texture.
     let appliedAniso = 1
-    if (mipLevels > 1 && anisoExt !== null) {
+    if (mipLevels > 1 && anisoExt !== null && !isArray) {
       const requested = options?.maxAnisotropy ?? anisoMax
       // WebGPU/spec: maxAnisotropy must be a power of two (1, 2, 4, 8, 16).
       // WebGL2 does not require a power of two, but we restrict it for parity.
@@ -852,11 +880,32 @@ export function createRealGL(
     }
     const id = nextTexture++
     textures.set(id, texture)
-    textureMeta.set(id, { mipLevels, maxLoadedLevel: 0, maxAnisotropy: appliedAniso, format })
+    textureMeta.set(id, { width, height, mipLevels, maxLoadedLevel: 0, maxAnisotropy: appliedAniso, format, ...(isArray ? { layers } : {}) })
     return id
   }
 
+  /** Task 228c — the texture's own shape, for the facade's layer-surface
+   *  validation (a layer surface must attach INSIDE the array's bounds and
+   *  at the array's format). */
+  function textureInfo(textureId: number): { width: number; height: number; format: GLTextureFormat; layers: number } {
+    const meta = textureMeta.get(textureId)
+    if (meta === undefined) throw new Error(`rune: textureInfo — texture ${textureId} not found`)
+    return { width: meta.width, height: meta.height, format: meta.format, layers: meta.layers ?? 0 }
+  }
+
+  /** Task 228c — THE UPLOAD REFUSAL: an array texture's storage is 3D
+   *  (texStorage3D); the 2D upload family would raise GL_INVALID_OPERATION
+   *  and silently lose pixels. The contract refuses loudly instead
+   *  (texSubImage3D is a future axis). */
+  function refuseArrayUpload(textureId: number, fn: string): void {
+    const meta = textureMeta.get(textureId)
+    if (meta?.layers !== undefined) {
+      throw new Error(`rune: ${fn} — texture ${textureId} is a ${meta.layers}-layer array texture; the 2D upload family does not reach it (texSubImage3D is a future axis)`)
+    }
+  }
+
   function texSubImage2D(textureId: number, x: number, y: number, width: number, height: number, bytes: Uint8Array | Float32Array): void {
+    refuseArrayUpload(textureId, 'texSubImage2D')
     invalidateUnitBinds()
     gl.bindTexture(gl.TEXTURE_2D, textures.get(textureId) ?? null)
     // Task 75b (driver-proofing): the raw-byte upload contract is EXACT bytes
@@ -883,6 +932,7 @@ export function createRealGL(
   }
 
   function texImage2DFromSource(textureId: number, source: GLImageSource, options?: { flipY?: boolean }): void {
+    refuseArrayUpload(textureId, 'texImage2DFromSource')
     invalidateUnitBinds()
     gl.bindTexture(gl.TEXTURE_2D, textures.get(textureId) ?? null)
     // Permalink overload: texImage2D(target, level, internalformat, format, type, source)
@@ -932,6 +982,7 @@ export function createRealGL(
   }
 
   function texSubImage2DFromSource(textureId: number, x: number, y: number, source: GLImageSource, options?: { flipY?: boolean }): void {
+    refuseArrayUpload(textureId, 'texSubImage2DFromSource')
     invalidateUnitBinds()
     gl.bindTexture(gl.TEXTURE_2D, textures.get(textureId) ?? null)
     // The texSubImage2D overload with TexImageSource: updates only the region
@@ -1051,6 +1102,10 @@ export function createRealGL(
       // is ignored by MIN_FILTER=LINEAR without mipmap, but we set 0 for cleanliness).
       maxLevel = meta !== undefined ? meta.maxLoadedLevel : 0
     }
+    // Task 228c — THE TARGET LAW: an array texture binds on TEXTURE_2D_ARRAY
+    // (its state lives on that target); everything else stays TEXTURE_2D.
+    const meta = textureMeta.get(underlyingTextureId)
+    const bindTarget = meta?.layers !== undefined ? gl.TEXTURE_2D_ARRAY : gl.TEXTURE_2D
     const cachedBind = unitBindCache.get(unit)
     if (
       cachedBind !== undefined &&
@@ -1064,7 +1119,7 @@ export function createRealGL(
       return
     }
     gl.activeTexture(gl.TEXTURE0 + unit)
-    gl.bindTexture(gl.TEXTURE_2D, textures.get(underlyingTextureId) ?? null)
+    gl.bindTexture(bindTarget, textures.get(underlyingTextureId) ?? null)
     // The sampler's base/maximum mip level. WebGL2 spec: TEXTURE_BASE_LEVEL
     // and TEXTURE_MAX_LEVEL are per-texture-object state, NOT per-bind. That is why
     // we always reset them on bindTexture, so a previous bind (with
@@ -1072,8 +1127,8 @@ export function createRealGL(
     // This matters especially for bindTexture(viewId, unit=0) right after
     // bindTexture(textureId, unit=1) — without this rewrite unit=0
     // would inherit the view's range, which it must not.
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, baseLevel)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, maxLevel)
+    gl.texParameteri(bindTarget, gl.TEXTURE_BASE_LEVEL, baseLevel)
+    gl.texParameteri(bindTarget, gl.TEXTURE_MAX_LEVEL, maxLevel)
     unitBindCache.set(unit, { textureId: underlyingTextureId, baseLevel, maxLevel })
     // unitTextures stores the underlying textureId (NOT the viewId) — needed for
     // feedback-loop prevention in bindTarget: target and sampler on the same
@@ -1144,7 +1199,22 @@ export function createRealGL(
     depthTextureId?: number,
     samples?: number,
     extraColorTextureIds?: readonly number[],
+    layer?: number,
   ): number {
+    // Task 228c — THE LAYER TARGET: layer !== undefined = the color
+    // attachment is ONE layer of an array texture
+    // (framebufferTextureLayer). The combination guards are the honest
+    // refusals: an array layer cannot ride a multisampled renderbuffer
+    // twin (the MSAA path resolves via blitFramebuffer between same-shape
+    // 2D storages), and the MRT axis does not grow a layer dimension yet.
+    if (layer !== undefined) {
+      const layerMeta = textureMeta.get(textureId)
+      if (layerMeta === undefined) throw new Error(`rune: createTarget — array texture ${textureId} not found`)
+      if (layerMeta.layers === undefined) throw new Error(`rune: createTarget — texture ${textureId} is not an array texture (created without layers)`)
+      if (layer < 0 || layer >= layerMeta.layers) throw new Error(`rune: createTarget — layer ${layer} out of bounds for ${layerMeta.layers} layers`)
+      if (samples !== undefined && samples > 1) throw new Error('rune: createTarget — a layer surface cannot be multisampled (the MSAA resolve path is 2D-only)')
+      if (extraColorTextureIds !== undefined && extraColorTextureIds.length > 0) throw new Error('rune: createTarget — a layer surface cannot carry MRT extras (the layer axis is attachment-0 only)')
+    }
     // Task 220 — THE MSAA SURFACE: >1 = the multisampled target. WebGL2
     // core guarantees MAX_SAMPLES ≥ 4; a driver that still refuses the
     // storage leaves the MSAA FBO incomplete and the honest throw below
@@ -1185,7 +1255,14 @@ export function createRealGL(
     let depthRenderbuffer: WebGLRenderbuffer | null = null
     let attachedDepthTexture = false
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, textures.get(textureId) ?? null, 0)
+    // Task 228c — the layer attach: framebufferTextureLayer binds ONE
+    // array layer as the attachment (framebufferTexture2D would be
+    // INVALID_ENUM on TEXTURE_2D_ARRAY).
+    if (layer !== undefined) {
+      gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, textures.get(textureId) ?? null, 0, layer)
+    } else {
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, textures.get(textureId) ?? null, 0)
+    }
     // Task 227 — MRT: the extra attachments land at COLOR_ATTACHMENT1..N.
     const EXTRA_ATTACHMENTS = [gl.COLOR_ATTACHMENT1, gl.COLOR_ATTACHMENT2, gl.COLOR_ATTACHMENT3]
     for (let e = 0; e < extraIds.length; e++) {
@@ -2176,6 +2253,7 @@ export function createRealGL(
   }
 
   function texSubImage2DBuffer(textureId: number, x: number, y: number, width: number, height: number, bufferId: number, byteOffset = 0): void {
+    refuseArrayUpload(textureId, 'texSubImage2DBuffer')
     const texture = textures.get(textureId)
     if (texture === undefined) {
       throw new Error(`rune: texSubImage2DBuffer — no such texture ${textureId}`)
@@ -2225,6 +2303,7 @@ export function createRealGL(
     setUniform1f,
     setUniform1i,
     createTexture,
+    textureInfo,
     texSubImage2D,
     texImage2DFromSource,
     texSubImage2DFromSource,

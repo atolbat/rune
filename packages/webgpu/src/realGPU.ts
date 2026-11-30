@@ -160,6 +160,9 @@ export async function createRealGPU(
   const textureBindGroups = new Map<string, GPUBindGroup>()
   const targets = new Map<number, {
     view: GPUTextureView
+    /** Task 228c — the array layer this target renders into (a layer
+     *  target); the readback origin's z. */
+    layer?: number
     depthView: GPUTextureView | null
     depthTexture: GPUTexture | null
     /** Task 215 (A6) — the depth attachment's format (the pipeline variant
@@ -478,9 +481,17 @@ export async function createRealGPU(
     w: number,
     h: number,
     textureFormat: TextureFormat = 'rgba8unorm',
-    options?: { mipLevels?: number; maxAnisotropy?: number; wrap?: 'clamp' | 'repeat' },
+    options?: { mipLevels?: number; maxAnisotropy?: number; wrap?: 'clamp' | 'repeat'; layers?: number },
   ): number {
     const mipLevels = options?.mipLevels ?? 1
+    // Task 228c — THE TEXTURE ARRAY: layers > 1 = a depth>1 '2d' texture
+    // (WebGPU's array texture). The SAMPLING view is '2d-array' (the
+    // texture_2d_array<f32> binding expects it); the render targets take
+    // per-layer '2d' views in createTarget.
+    const layers = options?.layers ?? 0
+    // layers > 0 = an array texture (a 1-LAYER array is legal — the plain
+    // techs' single cascade map rides the same array path).
+    const isArray = layers > 0
     // Task 67 HDR: 'rgba16float'/'rgba32float' — core WebGPU formats
     // (renderable, and for rgba16float — filterable too). rgba32float is
     // NOT linearly filtered without feature 'float32-filterable' — the
@@ -502,7 +513,7 @@ export async function createRealGPU(
       !String(gpuFormat).startsWith('depth')
       && (textureFormat !== 'rgba32float' || device.features.has('float32-filterable' as GPUFeatureName))
     const texture = device.createTexture({
-      size: [w, h],
+      size: [w, h, ...(isArray ? [layers] : [])],
       format: gpuFormat,
       // Task 80 (readback): COPY_SRC — copyTextureToBuffer for readTargetPixels
       // (surface.read()); parity with the GL facade (readPixels always reads the FBO).
@@ -556,8 +567,28 @@ export async function createRealGPU(
       ...(appliedAniso > 1 ? { maxAnisotropy: appliedAniso } : {}),
     })
     const id = nextTextureId++
-    textureRecords[id] = { texture, sampler, view: texture.createView(), format: gpuFormat, filterable, width: w, height: h }
+    textureRecords[id] = {
+      texture,
+      sampler,
+      // Task 228c — the array texture's SAMPLING view is '2d-array': the
+      // bind group entry must match the WGSL's texture_2d_array<f32>.
+      view: isArray ? texture.createView({ dimension: '2d-array' }) : texture.createView(),
+      format: gpuFormat,
+      filterable,
+      width: w,
+      height: h,
+      ...(isArray ? { layers } : {}),
+    }
     return id
+  }
+
+  /** Task 228c — the texture's shape for the facade's layer-surface
+   *  validation: { width, height, format (the GPU storage string),
+   *  layers }. The facade resolves its canonical id before comparing. */
+  function textureInfo(textureId: number): { width: number; height: number; format: string; layers: number } {
+    const record = textureRecords[textureId]
+    if (record === undefined) throw new Error(`rune: textureInfo — texture ${textureId} not found`)
+    return { width: record.width, height: record.height, format: record.format, layers: record.layers ?? 0 }
   }
 
   function texSubImage2D(textureId: number, x: number, y: number, w: number, h: number, bytes: Uint8Array): void {
@@ -770,6 +801,7 @@ export async function createRealGPU(
       // broke SOFT_PARTICLES, whose set is {1, 5}: "Binding doesn't exist in
       // [BindGroupLayout]" → an invalid pipeline → the error storm pause).
       textureBindings: hasTextures ? group1TextureBindings(wgsl) : [],
+      textureArrayBindings: hasTextures ? group1ArrayTextureBindings(wgsl) : [],
       // The count (kept for the memo keys / diagnostics): the number of
       // texture_2d declarations in group 1.
       textureCount: hasTextures ? countGroup1TextureBindings(wgsl) : 0,
@@ -801,7 +833,7 @@ export async function createRealGPU(
    *  on the pipeline; a declared format is incompatible with a pass that
    *  carries no depth attachment — a phone field report's storm pause). */
   function buildPipeline(
-    record: { wgsl: string; attrs: readonly GpuAttrSlot[]; hasTextures: boolean; hasStorage: boolean; textureBindings: readonly number[]; textureCount: number; desc: GpuPipelineDesc },
+    record: { wgsl: string; attrs: readonly GpuAttrSlot[]; hasTextures: boolean; hasStorage: boolean; textureBindings: readonly number[]; textureArrayBindings?: readonly number[]; textureCount: number; desc: GpuPipelineDesc },
     variant: TextureSampleVariant,
     withDepth: boolean,
     // Task 196 — the fragment target format of the CURRENT pass (the
@@ -848,12 +880,18 @@ export async function createRealGPU(
       // reserve tex@1, nrm@2, mat@3, mr@4, depth@5, and only prefix sets
       // coincide with a sequential layout. All textures of the command
       // share one sampler (binding 0).
-      const textureEntries: { binding: number; visibility: number; texture: { sampleType: TextureSampleVariant } }[] = []
+      const textureEntries: { binding: number; visibility: number; texture: { sampleType: TextureSampleVariant; viewDimension?: GPUTextureViewDimension } }[] = []
+      const arrayBindings = record.textureArrayBindings ?? []
       for (const binding of record.textureBindings.length > 0 ? record.textureBindings : [1]) {
         textureEntries.push({
           binding,
           visibility: GPUShaderStage.FRAGMENT,
-          texture: { sampleType: variant },
+          texture: {
+            sampleType: variant,
+            // Task 228c — an array binding's view dimension ('2d' default
+            // would reject the '2d-array' view at bind time).
+            ...(arrayBindings.includes(binding) ? { viewDimension: '2d-array' as GPUTextureViewDimension } : {}),
+          },
         })
       }
       layouts.push(device.createBindGroupLayout({
@@ -1021,7 +1059,7 @@ export async function createRealGPU(
    *  r32float z-prepass tile, the bgra8 canvas, an HDR surface). The lazy
    *  cache is a small string-keyed Map (see ensurePipeline). */
   function setPipelineVariant(
-    record: { wgsl: string; attrs: readonly GpuAttrSlot[]; hasTextures: boolean; hasStorage: boolean; textureBindings: readonly number[]; textureCount: number; desc: GpuPipelineDesc; variants: Map<string, GPURenderPipeline> },
+    record: { wgsl: string; attrs: readonly GpuAttrSlot[]; hasTextures: boolean; hasStorage: boolean; textureBindings: readonly number[]; textureArrayBindings?: readonly number[]; textureCount: number; desc: GpuPipelineDesc; variants: Map<string, GPURenderPipeline> },
     variant: TextureSampleVariant,
   ): void {
     // Task 196: the pass's own color format; unknown (null) only before
@@ -1363,9 +1401,19 @@ export async function createRealGPU(
     depthTextureId?: number,
     samples?: number,
     extraColorTextureIds?: readonly number[],
+    layer?: number,
   ): number {
     const record = textureRecords[textureId]
     if (record === undefined) throw new Error(`rune: createTarget — texture ${textureId} not found`)
+    // Task 228c — THE LAYER TARGET: layer !== undefined = the color
+    // attachment is ONE layer of an array texture (a per-layer '2d' view).
+    // The combination guards mirror the GL leg's honest refusals.
+    if (layer !== undefined) {
+      if (record.layers === undefined) throw new Error(`rune: createTarget — texture ${textureId} is not an array texture (created without layers)`)
+      if (layer < 0 || layer >= record.layers) throw new Error(`rune: createTarget — layer ${layer} out of bounds for ${record.layers} layers`)
+      if (samples !== undefined && samples > 1) throw new Error('rune: createTarget — a layer surface cannot be multisampled (the MSAA resolve path is 2D-only)')
+      if (extraColorTextureIds !== undefined && extraColorTextureIds.length > 0) throw new Error('rune: createTarget — a layer surface cannot carry MRT extras (the layer axis is attachment-0 only)')
+    }
     // Task 227 — MRT: the extra color attachments. Same size as the
     // attachment-0 texture, caller-owned (createTexture), distinct ids.
     const extraIds = extraColorTextureIds ?? []
@@ -1469,7 +1517,13 @@ export async function createRealGPU(
     }
     const id = nextTargetId++
     targets.set(id, {
-      view: record.view,
+      // Task 228c — a layer target renders into a per-layer '2d' view
+      // (baseArrayLayer = layer); a plain target keeps the full view.
+      view: layer !== undefined && record.layers !== undefined
+        ? record.texture.createView({ dimension: '2d', baseArrayLayer: layer, arrayLayerCount: 1 })
+        : record.view,
+      // Task 228c — the readback origin's z (which array layer to copy).
+      ...(layer !== undefined && record.layers !== undefined ? { layer } : {}),
       depthView: targetDepthView,
       depthTexture: targetDepthTexture,
       depthFormat: targetDepthFormat,
@@ -1955,8 +2009,10 @@ export async function createRealGPU(
           size: bytesPerRow * h,
           usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
         })
+        // Task 228c — a layer target copies ITS layer (origin z = layer).
+        const readLayer = target.layer ?? 0
         encoder.copyTextureToBuffer(
-          { texture: record.texture },
+          { texture: record.texture, origin: { x: 0, y: 0, z: readLayer } },
           { buffer, bytesPerRow, rowsPerImage: h },
           [w, h, 1],
         )
@@ -2589,6 +2645,7 @@ export async function createRealGPU(
     setCanvasClearColor,
     supportedSampleCounts,
     createTexture,
+    textureInfo,
     texSubImage2D,
     copyExternalImageToTexture,
     copyExternalImageToTextureMip,
@@ -2660,6 +2717,9 @@ interface PipelineRecord {
    *  resources, in declaration order — the layout (and the bind group)
    *  mirror the shader's own numbering instead of a sequential 1..N. */
   readonly textureBindings: readonly number[]
+  /** Task 228c — the group-1 bindings declared texture_2d_array<f32>
+   *  (their layout entries need viewDimension '2d-array'). */
+  readonly textureArrayBindings: readonly number[]
   readonly desc: GpuPipelineDesc
   /** Task 145/172/196: the lazy variant cache keyed
    *  `sampleType|depth-presence|target-format` (was: two nullable fields,
@@ -2680,6 +2740,10 @@ interface TextureRecord {
    *  door). */
   readonly width: number
   readonly height: number
+  /** Task 228c — THE TEXTURE ARRAY: layers > 1 = a depth>1 '2d' texture;
+   *  the sampling view is '2d-array', the render targets take per-layer
+   *  '2d' views. */
+  readonly layers?: number
 }
 
 /** The sub-view id namespace base (nextTextureViewId starts here — the
@@ -2711,5 +2775,20 @@ export function group1TextureBindings(wgsl: string): number[] {
     if (Number.isInteger(binding) && binding >= 0 && !found.includes(binding)) found.push(binding)
   }
   if (found.length === 0) found.push(1) // the legacy single-texture contract
+  return found
+}
+
+/** Task 228c — the group-1 bindings declared as texture_2d_array<f32>:
+ *  their bind-group-layout entries need viewDimension '2d-array' (the
+ *  default is '2d' — a '2d-array' view bound against it is a validation
+ *  error). */
+export function group1ArrayTextureBindings(wgsl: string): number[] {
+  const found: number[] = []
+  for (const match of wgsl.matchAll(/@group\(1\)[^\n;]*var\s+\w+\s*:\s*texture_2d_array<f32>/g)) {
+    const bMatch = /@binding\((\d+)\)/.exec(match[0])
+    if (bMatch === null) continue
+    const binding = Number(bMatch[1])
+    if (Number.isInteger(binding) && binding >= 0 && !found.includes(binding)) found.push(binding)
+  }
   return found
 }

@@ -93,6 +93,18 @@ export interface SurfaceOptions {
   *  twins + a blitFramebuffer resolve at every pass boundary leaving the
   *  target — depthTexture RIDES FREE (GL resolves depth too). */
   readonly samples?: number
+  /** Task 228c — THE TEXTURE ARRAY LAYER: attach this surface to ONE
+   *  layer of an EXISTING array texture (created with layers). The 4 CSM
+   *  cascade maps are one texture — each cascade's surface attaches its
+   *  layer, and the mesh binds the ARRAY texture once (the layer is picked
+   *  in-shader). The surface owns its FBO + depth but NOT the array
+   *  texture (dispose skips it — the owner deletes it once). Requires
+   *  layer; the format must match the array's storage; MRT extras and
+   *  MSAA are refused (the layer axis is attachment-0 only). The exposed
+   *  texture handle is the ARRAY texture. */
+  readonly layerTexture?: number
+  /** The array layer index for layerTexture (0-based, inside bounds). */
+  readonly layer?: number
 }
 
 /** Result of reading a surface (Task 80: readback — the first slice of

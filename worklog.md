@@ -2969,3 +2969,67 @@ shadow behavior below is a named chunk of three.js, not a rune invention.
    the shadows track the camera correctly (the CSM fit re-fits, the maps
    re-render, the idle frames are stable at 0 diff); the WGSL audit passes
    on a real device; 0 page errors everywhere. Cache bust v=234.
+
+## Task 228c — THE PARKED PLAN STAGES, RE-DERIVED AND DELIVERED (227g item 4)
+
+The plan text lost to the context compaction in 227g is re-derived from the
+task threads: (2) MeshPipeline-склейка, (3) MRT (delivered in 227), (4)
+texture arrays. The audit found (2) and the per-instance columns ALREADY
+delivered incrementally — this round delivers the missing stage + the new
+asks.
+
+1. **THE AUDIT — WHAT WAS ALREADY THERE** (honest accounting, no
+   re-invention): MeshPipeline-склейка = the WG pipelineCache (Task 132/144:
+   structural keys × the vertex-layout signature × the concat-chain lookup)
+   + the GL multi-draw tier (Task 169/187: multiDrawArraysInstanced/
+   multiDrawElementsInstanced merge the same-command runs) + the rolling
+   cursor (Task 227). Per-instance columns = scene/instances.ts (Task 81/85:
+   the world matrices as a stride-64/divisor-1 instance attribute) +
+   vertexAttribDivisor (realGL) + the WG stepMode in the layout key.
+2. **TEXTURE ARRAYS (the flagship, both backends)**: createTexture gains
+   layers (GL: texStorage3D on TEXTURE_2D_ARRAY; WG: a depth>1 '2d'
+   texture with a '2d-array' sampling view). THE TARGET LAW: an array
+   texture binds on TEXTURE_2D_ARRAY (bindTexture + the sampler params);
+   createTarget(layer) attaches ONE layer via framebufferTextureLayer (GL)
+   / a per-layer '2d' view (WG); the WG readback copies origin z = layer;
+   textureInfo() exposes the shape for the facade validation. The 2D
+   upload family refuses array textures loudly (texSubImage3D is a future
+   axis); layer+MSAA and layer+MRT are refused at the door. The layout
+   entries for texture_2d_array bindings carry viewDimension '2d-array'
+   (group1ArrayTextureBindings scans the WGSL); the GLSL reflector learns
+   sampler2DArray (it was silently dropped from the unit-binding list —
+   the demo drew black until this fix). The facade: surface({layerTexture,
+   layer}) — a layer surface owns its FBO + depth but NOT the array
+   texture (the double-delete would poison the other layers); MRT/MSAA/
+   canvas-format combos refused; journalGpu/resourceSession*/recording*
+   gain textureInfo passthroughs (the recorders track created shapes).
+3. **THE DEMO — THE 4 CSM CASCADE MAPS ARE ONE ARRAY**: 4 surfaces × own
+   textures → ONE 4-layer rgba32float array; the mesh binds it ONCE
+   (sampler2DArray t_s0 + the layer picked in-shader; the plain techs ride
+   layer 0); the VSM chain rides 1-layer arrays end to end (the blur reads
+   sampler2DArray — the mapPass/blurredSurf pair sits on SEPARATE
+   1-layer textures, pass 2 samples mapPass while writing blurredSurf);
+   the non-VSM boots feed a 1×1 array stand-in as t_vsm (an unfed sampler
+   is an incomplete texture unit and kills the whole draw). The mesh's
+   sampler count 4 → 1; the bind surface count 4 → 1 (+ 4 layer FBOs).
+4. **RENDERER.INFO** (the three.js renderer.info parity): the
+   StatsCollector was in the engine since the early tasks but never
+   exposed — both renderers now publish live `info` (cpuMs/gpuMs/
+   memoryEstimate/drawCalls/frameCount; the WG leg gains the collector's
+   begin/end hooks — it had none). The demo prints it every 64 frames:
+   the skip's visibility — an idle frame records 1, a moving frame the
+   full pipeline.
+5. **THE QUALITY GATE, BIT-FOR-BIT**: the pre/post screenshots differ in
+   0 pixels (max channel delta 0) on ALL FOUR techs — the array texel
+   fetch is the same fetch. The drag test: the shadows track the camera
+   exactly as before (the same diff numbers as the pre-array run), the
+   idle frames stable. WGSL audit PASS ×4 on a real device; 2256/2256
+   tests; tsc 0. SwiftShader idle ~39 ms/frame (unchanged — the arrays'
+   win is structural: 1 texture object instead of 4, 1 sampler instead
+   of 4, and the capacity to grow cascades without new binds).
+6. **HONEST PARKS**: F_CUSTOM — the parked plan's text is lost; the only
+   trace is loaders/pipes.ts's "custom formats" note; the surface-format
+   catalog (227 #2) covered the concrete need — re-deriving a speculative
+   feature system would be dead code, parked again with this note. Audio
+   — no shadows/audio connection exists; implementing a subsystem nobody
+   asked a spec for is dead code; parked.

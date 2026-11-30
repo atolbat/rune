@@ -9,8 +9,9 @@ import {
   writerView,
   OpCode,
 } from '@rune/core'
-import type { ReadableSignal, TextureFormat, TransientPool, Journal, TransportClient, TransportFeedView } from '@rune/core'
+import type { ReadableSignal, TextureFormat, TransientPool, Journal, TransportClient, TransportFeedView, RendererStats } from '@rune/core'
 import { createRealGPU } from '@rune/webgpu'
+import { createStatsCollector } from '@rune/core'
 import { compileWgslSpec, createGpuExecutor, createSliceArena, createWgpuContext } from '@rune/webgpu'
 import { createUploadScheduler } from '@rune/core'
 import type { UploadScheduler, UploadSchedulerOptions } from '@rune/core'
@@ -89,6 +90,9 @@ export interface WebGpuRenderer {
   pass(fragment: string, options?: PassOptions): WgpuCommand
   /** Target surface: texture + fullscreen passes into it. */
   surface(options?: SurfaceOptions): Surface<WgpuCommand>
+  /** Task 228c — THE RENDERER.INFO: the live per-frame stats (the GL twin's
+   *  contract; drawCalls counts the frame's records). */
+  readonly info: RendererStats
   frame(callback: GpuFrameCallback): { cancel(): void }
   resize(cssWidth: number, cssHeight: number): void
   /** Task 216 — THE ADAPTIVE RENDER-SCALE HOOK: rewrite the boot dpr and
@@ -239,6 +243,9 @@ export async function createWebGpuRenderer(options: WebGpuRendererOptions): Prom
   let snapshotVersion = -1
   let callbacksSnapshot: GpuFrameCallback[] = []
   const startedAt = (options.now ?? defaultNow)()
+  // Task 228c — THE RENDERER.INFO stats (the GL twin collects them already;
+  // the WG leg gains the same counters — the skip's visibility on WG too).
+  const statsCollector = createStatsCollector(options.now ?? defaultNow)
   let lastNow = startedAt
   let running = false
   let cancelScheduled: (() => void) | null = null
@@ -288,9 +295,40 @@ export async function createWebGpuRenderer(options: WebGpuRendererOptions): Prom
     // the target follows the texture's record format (Task 196's axis
     // reads it back at every bindTarget).
     const format = surfaceOptions.format ?? 'canvas'
+    // Task 228c — THE LAYER SURFACE: layerTexture + layer attach the
+    // surface to ONE layer of an EXISTING array texture (createTexture
+    // with layers). The surface owns its FBO-equivalent target and depth
+    // but NOT the array texture — dispose skips it (the owner deletes it
+    // once). The exposed texture handle is the ARRAY texture (the mesh
+    // binds it once; the layer is picked in-shader).
+    const isLayerSurface = surfaceOptions.layerTexture !== undefined
+    if (isLayerSurface) {
+      if (surfaceOptions.layer === undefined) {
+        throw new Error('rune: surface — layerTexture requires layer (which array layer to attach)')
+      }
+      if ((surfaceOptions.colors?.length ?? 0) > 0) {
+        throw new Error('rune: surface — a layer surface cannot carry MRT extras (the layer axis is attachment-0 only)')
+      }
+      if (surfaceOptions.samples !== undefined && surfaceOptions.samples > 1) {
+        throw new Error('rune: surface — a layer surface cannot be multisampled (the MSAA resolve path is 2D-only)')
+      }
+      if (format === 'canvas') {
+        throw new Error('rune: surface — a layer surface cannot use the canvas format (arrays store explicit formats)')
+      }
+      const info = gpu.textureInfo(surfaceOptions.layerTexture)
+      if (info.layers < 1) {
+        throw new Error('rune: surface — layerTexture must be an array texture (created with layers)')
+      }
+      if (surfaceOptions.layer < 0 || surfaceOptions.layer >= info.layers) {
+        throw new Error(`rune: surface — layer ${surfaceOptions.layer} out of bounds for ${info.layers} layers`)
+      }
+      if (info.format !== format) {
+        throw new Error(`rune: surface — the layer surface's format '${format}' must match the array texture's storage ('${info.format}')`)
+      }
+    }
     // Canvas format: pipelines (targets: [format]) fit both the canvas
     // and the surface — no second pipeline-creation branch
-    const textureId = gpu.createTexture(width, height, format)
+    const textureId = isLayerSurface ? surfaceOptions.layerTexture! : gpu.createTexture(width, height, format)
     // Task 227 — MRT: the extra color attachments (same size, their own
     // formats — typically rgba16float twins of attachment 0).
     const extraColors = surfaceOptions.colors ?? []
@@ -326,7 +364,7 @@ export async function createWebGpuRenderer(options: WebGpuRendererOptions): Prom
     const depthTextureId = surfaceOptions.depthTexture === true && depth
       ? gpu.createTexture(width, height, 'depth32float')
       : undefined
-    const targetId = gpu.createTarget(textureId, width, height, depth, color, depthTextureId, samples, extraTextureIds)
+    const targetId = gpu.createTarget(textureId, width, height, depth, color, depthTextureId, samples, extraTextureIds, surfaceOptions.layer)
     let surfaceDisposed = false
     const textures = [
       { textureId, width, height },
@@ -359,7 +397,9 @@ export async function createWebGpuRenderer(options: WebGpuRendererOptions): Prom
         if (surfaceDisposed) return
         surfaceDisposed = true
         gpu.deleteTarget(targetId)
-        gpu.deleteTexture(textureId)
+        // Task 228c — a layer surface does NOT own the array texture (the
+        // owner deletes it once — a double delete kills the other layers).
+        if (!isLayerSurface) gpu.deleteTexture(textureId)
         for (const extraTextureId of extraTextureIds) gpu.deleteTexture(extraTextureId)
         if (depthTextureId !== undefined) gpu.deleteTexture(depthTextureId)
       },
@@ -393,7 +433,7 @@ export async function createWebGpuRenderer(options: WebGpuRendererOptions): Prom
     // silently shifts the id→binding alignment (the bind group would
     // attach the wrong texture, the loud compile error beats it).
     const declaredNames = new Set<string>()
-    for (const m of fragment.matchAll(/var\s+(\w+)\s*:\s*texture_2d<f32>/g)) declaredNames.add(m[1]!)
+    for (const m of fragment.matchAll(/var\s+(\w+)\s*:\s*texture_2d(?:_array)?<f32>/g)) declaredNames.add(m[1]!)
     const fedNames = new Set(inputs.map(([name]) => name))
     const missing: string[] = []
     for (const name of declaredNames) {
@@ -425,6 +465,7 @@ export async function createWebGpuRenderer(options: WebGpuRendererOptions): Prom
   /** Records a WG command into the frame tape (called from frame callbacks). */
   function recordIntoWriter(command: WgpuCommand, props: unknown = {}): void {
     command.record(props, frameCtx, writer)
+    statsCollector.addDrawCall()
   }
 
   /** Task 216 — THE ADAPTIVE RENDER-SCALE HOOK: overrides the boot dpr
@@ -460,6 +501,7 @@ export async function createWebGpuRenderer(options: WebGpuRendererOptions): Prom
     if (storm.paused) return // error storm: rendering paused
     updateFrameContext(nowMs)
     transients.beginFrame() // last frame's scratch starts aging
+    statsCollector.beginFrame()
     try {
       epoch.frame(() => {
         // M5 (Task 73): transport — snapshot of slots at the frame boundary (epoch),
@@ -477,6 +519,7 @@ export async function createWebGpuRenderer(options: WebGpuRendererOptions): Prom
         writer.emit(OpCode.EndPass, 0, 0, 0, 0)
         executor.run(writerView(writer)) // tapes: the same path as WebGL2
         uploads.drain() // idle slot: streaming after the frame
+        statsCollector.endFrame()
       })
     } catch (error) {
       // ONE bad frame must not kill the rAF loop forever (scheduleNext is
@@ -565,7 +608,7 @@ export async function createWebGpuRenderer(options: WebGpuRendererOptions): Prom
     gpu.dispose()
   }
 
-  return { gpu, multiDraw: options.multiDraw ?? true, size, aspect, time, uploads, transients, transport: options.transport ?? null, feed, restoreResources: session !== null ? (options?: { workingSet?: WorkingSet }) => session.restore(options?.workingSet) : undefined, ensureResident: session !== null ? (resourceId: number) => session.ensureResident(resourceId) : undefined, evictLRU: session !== null ? (options?: { budgetBytes?: number; pinned?: WorkingSet }) => session.evictLRU(options) : undefined, residencyStats: session !== null ? () => session.residencyStats() : undefined, command, pass, surface, frame, resize, setDpr, step, start, stop, restart, dispose }
+  return { gpu, multiDraw: options.multiDraw ?? true, size, aspect, time, uploads, transients, transport: options.transport ?? null, feed, get info() { return statsCollector.snapshot() }, restoreResources: session !== null ? (options?: { workingSet?: WorkingSet }) => session.restore(options?.workingSet) : undefined, ensureResident: session !== null ? (resourceId: number) => session.ensureResident(resourceId) : undefined, evictLRU: session !== null ? (options?: { budgetBytes?: number; pinned?: WorkingSet }) => session.evictLRU(options) : undefined, residencyStats: session !== null ? () => session.residencyStats() : undefined, command, pass, surface, frame, resize, setDpr, step, start, stop, restart, dispose }
 }
 
 /** Default surface clear color — the renderer background. */

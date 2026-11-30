@@ -34,7 +34,7 @@ import type { AnyCanvas } from './canvasHelpers.ts'
 import { withJournal } from './journalGl.ts'
 import { createResourceSessionGL } from './resourceSessionGL.ts'
 import type { ResourceJournal, RestoreReport, WorkingSet, EvictionReport, ResidencyStats } from '@rune/core'
-import type { StatsCollector, GpuTimer } from '@rune/core'
+import type { StatsCollector, GpuTimer, RendererStats } from '@rune/core'
 import { createStatsCollector } from '@rune/core'
 import type { TransportClient, TransportFeedView } from '@rune/core'
 import { createRendererFeedGL } from './rendererFeed.ts'
@@ -62,6 +62,9 @@ export interface FrameHandle {
 
 /** WebGL2 renderer: canvas, auto-loop, resize/DPR, sim-time, commands and live. */
 export interface WebGL2Renderer {
+  /** Task 228c — THE RENDERER.INFO: the live per-frame stats (the three.js
+   *  renderer.info parity — drawCalls counts the frame's records). */
+  readonly info: RendererStats
   readonly gl: GLFacade
   /** Task 219 — the unmasked RENDERER string (the software probe's source:
    *  SwiftShader-GL legs identify themselves here; empty when the debug
@@ -551,6 +554,35 @@ export function createWebGL2Renderer(options: WebGL2RendererOptions): WebGL2Rend
     const height = surfaceOptions.height ?? 512
     const depth = surfaceOptions.depth ?? false
     const color = surfaceOptions.color ?? (options.clear ?? DEFAULT_CLEAR).color
+    // Task 228c — THE LAYER SURFACE: layerTexture + layer attach the
+    // surface to ONE layer of an EXISTING array texture
+    // (createTexture(..., { layers })). The surface owns its FBO and its
+    // depth attachment but NOT the array texture — dispose skips it (the
+    // owner deletes it exactly once). The exposed texture handle is the
+    // ARRAY texture: the mesh binds it once and picks the layer in-shader.
+    const isLayerSurface = surfaceOptions.layerTexture !== undefined
+    if (isLayerSurface) {
+      if (surfaceOptions.layer === undefined) {
+        throw new Error('rune: surface — layerTexture requires layer (which array layer to attach)')
+      }
+      if ((surfaceOptions.colors?.length ?? 0) > 0) {
+        throw new Error('rune: surface — a layer surface cannot carry MRT extras (the layer axis is attachment-0 only)')
+      }
+      if (surfaceOptions.samples !== undefined && surfaceOptions.samples > 1) {
+        throw new Error('rune: surface — a layer surface cannot be multisampled (the MSAA resolve path is 2D-only)')
+      }
+      const info = gl.textureInfo(surfaceOptions.layerTexture)
+      if (info.layers < 1) {
+        throw new Error('rune: surface — layerTexture must be an array texture (created with layers)')
+      }
+      if (surfaceOptions.layer < 0 || surfaceOptions.layer >= info.layers) {
+        throw new Error(`rune: surface — layer ${surfaceOptions.layer} out of bounds for ${info.layers} layers`)
+      }
+      const requestedGl = surfaceOptions.format === undefined ? undefined : surfaceFormatToGl(surfaceOptions.format)
+      if (requestedGl === undefined || requestedGl !== info.format) {
+        throw new Error(`rune: surface — the layer surface's format '${surfaceOptions.format}' must match the array texture's storage ('${info.format}')`)
+      }
+    }
     // Task 227 — THE SURFACE FORMAT: the canonical id maps onto the GL
     // storage format ('rgba16float' — the HDR chain's currency rides
     // EXT_color_buffer_float's RGBA16F; the FBO completeness check is the
@@ -562,7 +594,7 @@ export function createWebGL2Renderer(options: WebGL2RendererOptions): WebGL2Rend
       throw new Error(`rune: surface — format '${surfaceOptions.format}' has no WebGL2 surface path (the supported set: rgba8unorm, rgba16float, rgba32float, r32float)`)
     }
     const formatName = surfaceOptions.format ?? 'rgba8unorm'
-    const textureId = gl.createTexture(width, height, { format: formatGl })
+    const textureId = isLayerSurface ? surfaceOptions.layerTexture! : gl.createTexture(width, height, { format: formatGl })
     // Task 227 — MRT: the extra color attachments (their own formats —
     // typically rgba16float twins of attachment 0).
     const extraColors = surfaceOptions.colors ?? []
@@ -600,7 +632,7 @@ export function createWebGL2Renderer(options: WebGL2RendererOptions): WebGL2Rend
     const samples = pickSampleCount(requestedSamples, gl.supportedSampleCounts())
     // Task 197: the depth precision axis passes through (16 default / 24 /
     // 32-float — the Hi-Z parity anchor; see GLFacade.createTarget).
-    const targetId = gl.createTarget(textureId, width, height, depth, color, surfaceOptions.depthBits, depthTextureId, samples, extraTextureIds)
+    const targetId = gl.createTarget(textureId, width, height, depth, color, surfaceOptions.depthBits, depthTextureId, samples, extraTextureIds, surfaceOptions.layer)
     let surfaceDisposed = false
     const textures = [
       { textureId, width, height },
@@ -637,7 +669,10 @@ export function createWebGL2Renderer(options: WebGL2RendererOptions): WebGL2Rend
         if (surfaceDisposed) return
         surfaceDisposed = true
         gl.deleteTarget(targetId)
-        gl.deleteTexture(textureId)
+        // Task 228c — a layer surface does NOT own the array texture: the
+        // owner deletes it exactly once (a double delete here would poison
+        // the other layers' FBOs with a deleted texture).
+        if (!isLayerSurface) gl.deleteTexture(textureId)
         for (const extraTextureId of extraTextureIds) gl.deleteTexture(extraTextureId)
         if (depthTextureId !== undefined) gl.deleteTexture(depthTextureId)
       },
@@ -683,19 +718,21 @@ export function createWebGL2Renderer(options: WebGL2RendererOptions): WebGL2Rend
     return withTarget(compiled, targetId, passOptions.clear === true)
   }
 
-  function texture(width: number, height: number, options?: { mipLevels?: number; maxAnisotropy?: number; format?: GLTextureFormat }): Texture {
+  function texture(width: number, height: number, options?: { mipLevels?: number; maxAnisotropy?: number; format?: GLTextureFormat; layers?: number }): Texture {
     const mipLevels = options?.mipLevels ?? 1
     // Task 67 HDR: the storage format (rgba8/rgba16f/rgba32f) — goes to the
     // facade (texStorage2D internalFormat + automatic derivation of upload
     // type) and to the journal (texture.create.format → restoration with the
     // same format).
     const format = options?.format
-    const textureId = gl.createTexture(width, height, { mipLevels, maxAnisotropy: options?.maxAnisotropy, format })
+    // Task 228c — layers: an ARRAY texture (texStorage3D); the memory
+    // estimate scales by the layer count.
+    const textureId = gl.createTexture(width, height, { mipLevels, maxAnisotropy: options?.maxAnisotropy, format, layers: options?.layers })
     // Memory tracking: bytes/pixel by format (rgba16f — 8, rgba32f — 16).
     // A mip chain adds ~33% (sum 1/4+1/16+...). For 256² rgba16f with 9
     // levels: 256*256*8 * 4/3 ≈ 700 KB (2× vs rgba8).
     const bytesPerPixel = format === 'rgba16f' ? 8 : format === 'rgba32f' ? 16 : 4
-    const memBytes = Math.round(width * height * bytesPerPixel * (mipLevels > 1 ? 4 / 3 : 1))
+    const memBytes = Math.round(width * height * (options?.layers ?? 1) * bytesPerPixel * (mipLevels > 1 ? 4 / 3 : 1))
     statsCollector?.addMemory(memBytes)
     const handle = makeTextureHandle(textureId, width, height, mipLevels, memBytes)
     // Belt-and-suspenders: if the user forgot to call dispose() and
@@ -1201,6 +1238,11 @@ export function createWebGL2Renderer(options: WebGL2RendererOptions): WebGL2Rend
     start,
     stop,
     dispose,
+    // Task 228c — THE RENDERER.INFO: the live RendererStats (the three.js
+    // renderer.info parity — drawCalls counts the frame's records).
+    get info() {
+      return statsCollector.snapshot()
+    },
   } as WebGL2Renderer
 }
 

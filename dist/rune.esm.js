@@ -7934,7 +7934,8 @@ var SIZE = {
   vec2: 2,
   float: 1,
   int: 1,
-  sampler2D: 1
+  sampler2D: 1,
+  sampler2DArray: 1
 };
 function reflectGlsl2(vertex, fragment) {
   const scannedAttributes = [...scanAttributes(vertex)].sort(byLocation);
@@ -7942,12 +7943,12 @@ function reflectGlsl2(vertex, fragment) {
   return {
     uniforms: [...scanUniforms(vertex), ...scanUniforms(fragment)],
     attributes: scannedAttributes.map((attr, i) => ({ ...attr, location: pinned[i] ?? attr.location })),
-    samplers: [...scanUniforms(vertex), ...scanUniforms(fragment)].filter((u) => u.type === "sampler2D").map((u) => u.name)
+    samplers: [...scanUniforms(vertex), ...scanUniforms(fragment)].filter((u) => u.type === "sampler2D" || u.type === "sampler2DArray").map((u) => u.name)
   };
 }
 function scanUniforms(source) {
   const found = [];
-  const re = /uniform\s+(mat4|vec4|vec3|vec2|float|int|sampler2D)\s+(\w+)\s*(?:\[\s*(\d+)\s*\])?\s*;/g;
+  const re = /uniform\s+(mat4|vec4|vec3|vec2|float|int|sampler2D|sampler2DArray)\s+(\w+)\s*(?:\[\s*(\d+)\s*\])?\s*;/g;
   for (const match of source.matchAll(re)) {
     const type = match[1];
     const count = match[3] !== undefined ? Number(match[3]) : 1;
@@ -8719,11 +8720,19 @@ function createRealGL(gl, onViewportHeal) {
   function createTexture(width, height, options) {
     const texture = gl.createTexture();
     invalidateUnitBinds();
-    gl.bindTexture(gl.TEXTURE_2D, texture);
+    const layers = options?.layers ?? 0;
+    const isArray = layers > 0;
+    const T = isArray ? gl.TEXTURE_2D_ARRAY : gl.TEXTURE_2D;
+    gl.bindTexture(T, texture);
     const mipLevels = options?.mipLevels ?? 1;
     const format = options?.format ?? "rgba8";
     const fi = formatInfo(format);
-    if (mipLevels > 1) {
+    if (isArray) {
+      gl.texStorage3D(T, mipLevels, fi.internalFormat, width, height, layers);
+      gl.texParameteri(T, gl.TEXTURE_MIN_FILTER, minFilter(format, mipLevels));
+      gl.texParameteri(T, gl.TEXTURE_MAG_FILTER, magFilter(format));
+      gl.texParameteri(T, gl.TEXTURE_MAX_LEVEL, 0);
+    } else if (mipLevels > 1) {
       gl.texStorage2D(gl.TEXTURE_2D, mipLevels, fi.internalFormat, width, height);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, minFilter(format, mipLevels));
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, magFilter(format));
@@ -8734,10 +8743,10 @@ function createRealGL(gl, onViewportHeal) {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, magFilter(format));
     }
     const wrapMode = options?.wrap === "repeat" ? gl.REPEAT : gl.CLAMP_TO_EDGE;
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrapMode);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrapMode);
+    gl.texParameteri(T, gl.TEXTURE_WRAP_S, wrapMode);
+    gl.texParameteri(T, gl.TEXTURE_WRAP_T, wrapMode);
     let appliedAniso = 1;
-    if (mipLevels > 1 && anisoExt !== null) {
+    if (mipLevels > 1 && anisoExt !== null && !isArray) {
       const requested = options?.maxAnisotropy ?? anisoMax;
       const clamped = Math.max(1, Math.min(requested, anisoMax));
       gl.texParameterf(gl.TEXTURE_2D, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, clamped);
@@ -8745,10 +8754,23 @@ function createRealGL(gl, onViewportHeal) {
     }
     const id = nextTexture++;
     textures.set(id, texture);
-    textureMeta.set(id, { mipLevels, maxLoadedLevel: 0, maxAnisotropy: appliedAniso, format });
+    textureMeta.set(id, { width, height, mipLevels, maxLoadedLevel: 0, maxAnisotropy: appliedAniso, format, ...isArray ? { layers } : {} });
     return id;
   }
+  function textureInfo(textureId) {
+    const meta = textureMeta.get(textureId);
+    if (meta === undefined)
+      throw new Error(`rune: textureInfo — texture ${textureId} not found`);
+    return { width: meta.width, height: meta.height, format: meta.format, layers: meta.layers ?? 0 };
+  }
+  function refuseArrayUpload(textureId, fn) {
+    const meta = textureMeta.get(textureId);
+    if (meta?.layers !== undefined) {
+      throw new Error(`rune: ${fn} — texture ${textureId} is a ${meta.layers}-layer array texture; the 2D upload family does not reach it (texSubImage3D is a future axis)`);
+    }
+  }
   function texSubImage2D(textureId, x, y, width, height, bytes) {
+    refuseArrayUpload(textureId, "texSubImage2D");
     invalidateUnitBinds();
     gl.bindTexture(gl.TEXTURE_2D, textures.get(textureId) ?? null);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
@@ -8760,6 +8782,7 @@ function createRealGL(gl, onViewportHeal) {
     gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, width, height, pair.format, pair.type, bytes);
   }
   function texImage2DFromSource(textureId, source, options) {
+    refuseArrayUpload(textureId, "texImage2DFromSource");
     invalidateUnitBinds();
     gl.bindTexture(gl.TEXTURE_2D, textures.get(textureId) ?? null);
     const flipY = options?.flipY ?? false;
@@ -8777,6 +8800,7 @@ function createRealGL(gl, onViewportHeal) {
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
   }
   function texSubImage2DFromSource(textureId, x, y, source, options) {
+    refuseArrayUpload(textureId, "texSubImage2DFromSource");
     invalidateUnitBinds();
     gl.bindTexture(gl.TEXTURE_2D, textures.get(textureId) ?? null);
     const flipY = options?.flipY ?? false;
@@ -8822,19 +8846,21 @@ function createRealGL(gl, onViewportHeal) {
       maxLevel = subView.maxMipLevel;
     } else {
       underlyingTextureId = textureOrViewId;
-      const meta = textureMeta.get(underlyingTextureId);
+      const meta2 = textureMeta.get(underlyingTextureId);
       baseLevel = 0;
-      maxLevel = meta !== undefined ? meta.maxLoadedLevel : 0;
+      maxLevel = meta2 !== undefined ? meta2.maxLoadedLevel : 0;
     }
+    const meta = textureMeta.get(underlyingTextureId);
+    const bindTarget2 = meta?.layers !== undefined ? gl.TEXTURE_2D_ARRAY : gl.TEXTURE_2D;
     const cachedBind = unitBindCache.get(unit);
     if (cachedBind !== undefined && cachedBind.textureId === underlyingTextureId && cachedBind.baseLevel === baseLevel && cachedBind.maxLevel === maxLevel) {
       unitTextures.set(unit, underlyingTextureId);
       return;
     }
     gl.activeTexture(gl.TEXTURE0 + unit);
-    gl.bindTexture(gl.TEXTURE_2D, textures.get(underlyingTextureId) ?? null);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, baseLevel);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, maxLevel);
+    gl.bindTexture(bindTarget2, textures.get(underlyingTextureId) ?? null);
+    gl.texParameteri(bindTarget2, gl.TEXTURE_BASE_LEVEL, baseLevel);
+    gl.texParameteri(bindTarget2, gl.TEXTURE_MAX_LEVEL, maxLevel);
     unitBindCache.set(unit, { textureId: underlyingTextureId, baseLevel, maxLevel });
     unitTextures.set(unit, underlyingTextureId);
   }
@@ -8871,7 +8897,20 @@ function createRealGL(gl, onViewportHeal) {
     canvasHeight = height;
     gl.viewport(0, 0, width, height);
   }
-  function createTarget(textureId, width, height, depth2, color, depthBits, depthTextureId, samples, extraColorTextureIds) {
+  function createTarget(textureId, width, height, depth2, color, depthBits, depthTextureId, samples, extraColorTextureIds, layer) {
+    if (layer !== undefined) {
+      const layerMeta = textureMeta.get(textureId);
+      if (layerMeta === undefined)
+        throw new Error(`rune: createTarget — array texture ${textureId} not found`);
+      if (layerMeta.layers === undefined)
+        throw new Error(`rune: createTarget — texture ${textureId} is not an array texture (created without layers)`);
+      if (layer < 0 || layer >= layerMeta.layers)
+        throw new Error(`rune: createTarget — layer ${layer} out of bounds for ${layerMeta.layers} layers`);
+      if (samples !== undefined && samples > 1)
+        throw new Error("rune: createTarget — a layer surface cannot be multisampled (the MSAA resolve path is 2D-only)");
+      if (extraColorTextureIds !== undefined && extraColorTextureIds.length > 0)
+        throw new Error("rune: createTarget — a layer surface cannot carry MRT extras (the layer axis is attachment-0 only)");
+    }
     const targetSamples = samples !== undefined && samples > 1 ? samples : 1;
     const extraIds = extraColorTextureIds ?? [];
     if (extraIds.length > 3) {
@@ -8889,7 +8928,11 @@ function createRealGL(gl, onViewportHeal) {
     let depthRenderbuffer = null;
     let attachedDepthTexture = false;
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, textures.get(textureId) ?? null, 0);
+    if (layer !== undefined) {
+      gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, textures.get(textureId) ?? null, 0, layer);
+    } else {
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, textures.get(textureId) ?? null, 0);
+    }
     const EXTRA_ATTACHMENTS = [gl.COLOR_ATTACHMENT1, gl.COLOR_ATTACHMENT2, gl.COLOR_ATTACHMENT3];
     for (let e = 0;e < extraIds.length; e++) {
       gl.framebufferTexture2D(gl.FRAMEBUFFER, EXTRA_ATTACHMENTS[e], gl.TEXTURE_2D, textures.get(extraIds[e]) ?? null, 0);
@@ -9535,6 +9578,7 @@ void main() {}
     transformPasses.delete(passId);
   }
   function texSubImage2DBuffer(textureId, x, y, width, height, bufferId, byteOffset = 0) {
+    refuseArrayUpload(textureId, "texSubImage2DBuffer");
     const texture = textures.get(textureId);
     if (texture === undefined) {
       throw new Error(`rune: texSubImage2DBuffer — no such texture ${textureId}`);
@@ -9570,6 +9614,7 @@ void main() {}
     setUniform1f,
     setUniform1i,
     createTexture,
+    textureInfo,
     texSubImage2D,
     texImage2DFromSource,
     texSubImage2DFromSource,
@@ -11717,6 +11762,7 @@ function withJournal(gl, journal) {
       return id;
     },
     useProgram: (id) => gl.useProgram(id),
+    textureInfo: (id) => gl.textureInfo(id),
     createBuffer: (data, usage) => {
       const id = gl.createBuffer(data, usage);
       journal.record({ kind: "createBuffer", id, data, usage });
@@ -11932,6 +11978,7 @@ function createResourceSessionGL(raw, journal) {
     createProgram: (vertex, fragment) => raw.createProgram(vertex, fragment),
     useProgram: (programId) => raw.useProgram(programId),
     supportedSampleCounts: () => raw.supportedSampleCounts(),
+    textureInfo: (id) => raw.textureInfo(id),
     createBuffer: (data, usage) => raw.createBuffer(data, usage),
     bindVertexBuffer: (bufferId, location, size, stride, byteOffset, divisor) => raw.bindVertexBuffer(bufferId, location, size, stride, byteOffset, divisor),
     readBuffer: (bufferId, dst) => raw.readBuffer(bufferId, dst),
@@ -12636,12 +12683,35 @@ function createWebGL2Renderer(options) {
     const height = surfaceOptions.height ?? 512;
     const depth2 = surfaceOptions.depth ?? false;
     const color = surfaceOptions.color ?? (options.clear ?? DEFAULT_CLEAR2).color;
+    const isLayerSurface = surfaceOptions.layerTexture !== undefined;
+    if (isLayerSurface) {
+      if (surfaceOptions.layer === undefined) {
+        throw new Error("rune: surface — layerTexture requires layer (which array layer to attach)");
+      }
+      if ((surfaceOptions.colors?.length ?? 0) > 0) {
+        throw new Error("rune: surface — a layer surface cannot carry MRT extras (the layer axis is attachment-0 only)");
+      }
+      if (surfaceOptions.samples !== undefined && surfaceOptions.samples > 1) {
+        throw new Error("rune: surface — a layer surface cannot be multisampled (the MSAA resolve path is 2D-only)");
+      }
+      const info = gl.textureInfo(surfaceOptions.layerTexture);
+      if (info.layers < 1) {
+        throw new Error("rune: surface — layerTexture must be an array texture (created with layers)");
+      }
+      if (surfaceOptions.layer < 0 || surfaceOptions.layer >= info.layers) {
+        throw new Error(`rune: surface — layer ${surfaceOptions.layer} out of bounds for ${info.layers} layers`);
+      }
+      const requestedGl = surfaceOptions.format === undefined ? undefined : surfaceFormatToGl(surfaceOptions.format);
+      if (requestedGl === undefined || requestedGl !== info.format) {
+        throw new Error(`rune: surface — the layer surface's format '${surfaceOptions.format}' must match the array texture's storage ('${info.format}')`);
+      }
+    }
     const formatGl = surfaceOptions.format !== undefined ? surfaceFormatToGl(surfaceOptions.format) : "rgba8";
     if (formatGl === undefined) {
       throw new Error(`rune: surface — format '${surfaceOptions.format}' has no WebGL2 surface path (the supported set: rgba8unorm, rgba16float, rgba32float, r32float)`);
     }
     const formatName = surfaceOptions.format ?? "rgba8unorm";
-    const textureId = gl.createTexture(width, height, { format: formatGl });
+    const textureId = isLayerSurface ? surfaceOptions.layerTexture : gl.createTexture(width, height, { format: formatGl });
     const extraColors = surfaceOptions.colors ?? [];
     if (extraColors.length > 3) {
       gl.deleteTexture(textureId);
@@ -12661,7 +12731,7 @@ function createWebGL2Renderer(options) {
     const depthTextureId = surfaceOptions.depthTexture === true && depth2 ? gl.createTexture(width, height, { format: "depth32f" }) : undefined;
     const requestedSamples = surfaceOptions.samples !== undefined && surfaceOptions.samples > 1 ? surfaceOptions.samples : 1;
     const samples = pickSampleCount(requestedSamples, gl.supportedSampleCounts());
-    const targetId = gl.createTarget(textureId, width, height, depth2, color, surfaceOptions.depthBits, depthTextureId, samples, extraTextureIds);
+    const targetId = gl.createTarget(textureId, width, height, depth2, color, surfaceOptions.depthBits, depthTextureId, samples, extraTextureIds, surfaceOptions.layer);
     let surfaceDisposed = false;
     const textures = [
       { textureId, width, height },
@@ -12694,7 +12764,8 @@ function createWebGL2Renderer(options) {
           return;
         surfaceDisposed = true;
         gl.deleteTarget(targetId);
-        gl.deleteTexture(textureId);
+        if (!isLayerSurface)
+          gl.deleteTexture(textureId);
         for (const extraTextureId of extraTextureIds)
           gl.deleteTexture(extraTextureId);
         if (depthTextureId !== undefined)
@@ -12734,9 +12805,9 @@ function createWebGL2Renderer(options) {
   function texture(width, height, options2) {
     const mipLevels = options2?.mipLevels ?? 1;
     const format = options2?.format;
-    const textureId = gl.createTexture(width, height, { mipLevels, maxAnisotropy: options2?.maxAnisotropy, format });
+    const textureId = gl.createTexture(width, height, { mipLevels, maxAnisotropy: options2?.maxAnisotropy, format, layers: options2?.layers });
     const bytesPerPixel2 = format === "rgba16f" ? 8 : format === "rgba32f" ? 16 : 4;
-    const memBytes = Math.round(width * height * bytesPerPixel2 * (mipLevels > 1 ? 4 / 3 : 1));
+    const memBytes = Math.round(width * height * (options2?.layers ?? 1) * bytesPerPixel2 * (mipLevels > 1 ? 4 / 3 : 1));
     statsCollector?.addMemory(memBytes);
     const handle = makeTextureHandle(textureId, width, height, mipLevels, memBytes);
     textureRegistry.register(handle, textureId);
@@ -13073,7 +13144,10 @@ function createWebGL2Renderer(options) {
     service,
     start,
     stop,
-    dispose
+    dispose,
+    get info() {
+      return statsCollector.snapshot();
+    }
   };
 }
 function acquireWebGL2(canvas, overrides) {
@@ -13259,7 +13333,7 @@ function scanAttributes2(wgsl) {
 }
 function scanTextures(wgsl) {
   const found = [];
-  for (const match of wgsl.matchAll(/@group\(1\)[^\n;]*var\s+(\w+)\s*:\s*(texture_2d<f32>|sampler)/g)) {
+  for (const match of wgsl.matchAll(/@group\(1\)[^\n;]*var\s+(\w+)\s*:\s*(texture_2d<f32>|texture_2d_array<f32>|sampler)/g)) {
     const bMatch = /@binding\((\d+)\)/.exec(match[0]);
     found.push({
       name: match[1],
@@ -14356,10 +14430,12 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
   }
   function createTexture(w, h, textureFormat = "rgba8unorm", options) {
     const mipLevels = options?.mipLevels ?? 1;
+    const layers = options?.layers ?? 0;
+    const isArray = layers > 0;
     const gpuFormat = textureFormat === "canvas" ? format : resolveGpuFormat(textureFormat);
     const filterable = !String(gpuFormat).startsWith("depth") && (textureFormat !== "rgba32float" || device.features.has("float32-filterable"));
     const texture = device.createTexture({
-      size: [w, h],
+      size: [w, h, ...isArray ? [layers] : []],
       format: gpuFormat,
       usage: String(gpuFormat).startsWith("depth") ? GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT : GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT,
       mipLevelCount: mipLevels
@@ -14380,8 +14456,23 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
       ...appliedAniso > 1 ? { maxAnisotropy: appliedAniso } : {}
     });
     const id = nextTextureId++;
-    textureRecords[id] = { texture, sampler, view: texture.createView(), format: gpuFormat, filterable, width: w, height: h };
+    textureRecords[id] = {
+      texture,
+      sampler,
+      view: isArray ? texture.createView({ dimension: "2d-array" }) : texture.createView(),
+      format: gpuFormat,
+      filterable,
+      width: w,
+      height: h,
+      ...isArray ? { layers } : {}
+    };
     return id;
+  }
+  function textureInfo(textureId) {
+    const record = textureRecords[textureId];
+    if (record === undefined)
+      throw new Error(`rune: textureInfo — texture ${textureId} not found`);
+    return { width: record.width, height: record.height, format: record.format, layers: record.layers ?? 0 };
   }
   function texSubImage2D(textureId, x, y, w, h, bytes) {
     const record = textureRecords[textureId];
@@ -14474,6 +14565,7 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
       hasTextures,
       hasStorage: /@group\(2\)[^\n;]*var<storage,\s*read>/.test(wgsl),
       textureBindings: hasTextures ? group1TextureBindings(wgsl) : [],
+      textureArrayBindings: hasTextures ? group1ArrayTextureBindings(wgsl) : [],
       textureCount: hasTextures ? countGroup1TextureBindings(wgsl) : 0,
       desc: desc ?? {},
       variants: new Map
@@ -14502,11 +14594,15 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
     const layouts = [group0];
     if (record.hasTextures) {
       const textureEntries = [];
+      const arrayBindings = record.textureArrayBindings ?? [];
       for (const binding of record.textureBindings.length > 0 ? record.textureBindings : [1]) {
         textureEntries.push({
           binding,
           visibility: GPUShaderStage.FRAGMENT,
-          texture: { sampleType: variant }
+          texture: {
+            sampleType: variant,
+            ...arrayBindings.includes(binding) ? { viewDimension: "2d-array" } : {}
+          }
         });
       }
       layouts.push(device.createBindGroupLayout({
@@ -14819,10 +14915,20 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
     canvasClearA = a;
     canvasDepthClear = depth2 ?? 1;
   }
-  function createTarget(textureId, targetWidth, targetHeight, depth2, color, depthTextureId, samples, extraColorTextureIds) {
+  function createTarget(textureId, targetWidth, targetHeight, depth2, color, depthTextureId, samples, extraColorTextureIds, layer) {
     const record = textureRecords[textureId];
     if (record === undefined)
       throw new Error(`rune: createTarget — texture ${textureId} not found`);
+    if (layer !== undefined) {
+      if (record.layers === undefined)
+        throw new Error(`rune: createTarget — texture ${textureId} is not an array texture (created without layers)`);
+      if (layer < 0 || layer >= record.layers)
+        throw new Error(`rune: createTarget — layer ${layer} out of bounds for ${record.layers} layers`);
+      if (samples !== undefined && samples > 1)
+        throw new Error("rune: createTarget — a layer surface cannot be multisampled (the MSAA resolve path is 2D-only)");
+      if (extraColorTextureIds !== undefined && extraColorTextureIds.length > 0)
+        throw new Error("rune: createTarget — a layer surface cannot carry MRT extras (the layer axis is attachment-0 only)");
+    }
     const extraIds = extraColorTextureIds ?? [];
     if (extraIds.length > 3) {
       throw new Error(`rune: createTarget — ${extraIds.length} extra color attachments exceeds the 4-target MRT contract (attachment 0 + 3)`);
@@ -14904,7 +15010,8 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
     }
     const id = nextTargetId++;
     targets.set(id, {
-      view: record.view,
+      view: layer !== undefined && record.layers !== undefined ? record.texture.createView({ dimension: "2d", baseArrayLayer: layer, arrayLayerCount: 1 }) : record.view,
+      ...layer !== undefined && record.layers !== undefined ? { layer } : {},
       depthView: targetDepthView,
       depthTexture: targetDepthTexture,
       depthFormat: targetDepthFormat,
@@ -15218,7 +15325,8 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
           size: bytesPerRow * h,
           usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
         });
-        encoder.copyTextureToBuffer({ texture: record.texture }, { buffer, bytesPerRow, rowsPerImage: h }, [w, h, 1]);
+        const readLayer = target.layer ?? 0;
+        encoder.copyTextureToBuffer({ texture: record.texture, origin: { x: 0, y: 0, z: readLayer } }, { buffer, bytesPerRow, rowsPerImage: h }, [w, h, 1]);
         const swizzle = record.format === "bgra8unorm" || record.format === "bgra8unorm-srgb";
         const halfRow = readbackBpp === 8;
         const floatRow = readbackBpp === 8 || readbackBpp === 16;
@@ -15702,6 +15810,7 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
     setCanvasClearColor,
     supportedSampleCounts,
     createTexture,
+    textureInfo,
     texSubImage2D,
     copyExternalImageToTexture,
     copyExternalImageToTextureMip,
@@ -15777,6 +15886,18 @@ function group1TextureBindings(wgsl) {
   }
   if (found.length === 0)
     found.push(1);
+  return found;
+}
+function group1ArrayTextureBindings(wgsl) {
+  const found = [];
+  for (const match of wgsl.matchAll(/@group\(1\)[^\n;]*var\s+\w+\s*:\s*texture_2d_array<f32>/g)) {
+    const bMatch = /@binding\((\d+)\)/.exec(match[0]);
+    if (bMatch === null)
+      continue;
+    const binding = Number(bMatch[1]);
+    if (Number.isInteger(binding) && binding >= 0 && !found.includes(binding))
+      found.push(binding);
+  }
   return found;
 }
 // packages/webgpu/src/capsProbe.ts
@@ -15989,6 +16110,7 @@ function makeGPUProbe(adapter, preferredFormat, device) {
 }
 // packages/gl/src/webgpuRenderer.ts
 init_src();
+init_src();
 
 // packages/gl/src/journalGpu.ts
 function withJournalGpu(gpu, journal) {
@@ -16000,6 +16122,7 @@ function withJournalGpu(gpu, journal) {
     resize: (w, h) => gpu.resize(w, h),
     setCanvasClearColor: (color, depth2) => gpu.setCanvasClearColor(color, depth2),
     supportedSampleCounts: () => gpu.supportedSampleCounts(),
+    textureInfo: (id) => gpu.textureInfo(id),
     createTexture: (width, height, format, options) => {
       const id = gpu.createTexture(width, height, format, options);
       texSizes.set(id, { w: width, h: height });
@@ -16202,6 +16325,7 @@ function createResourceSessionGPU(raw, journal) {
     resize: (w, h) => raw.resize(w, h),
     setCanvasClearColor: (color, depth2) => raw.setCanvasClearColor(color, depth2),
     supportedSampleCounts: () => raw.supportedSampleCounts(),
+    textureInfo: (id) => raw.textureInfo(id),
     createTexture: (width, height, format, options) => {
       const rawId = raw.createTexture(width, height, format, options);
       const id = nextTex++;
@@ -16608,6 +16732,7 @@ async function createWebGpuRenderer(options) {
   let snapshotVersion = -1;
   let callbacksSnapshot = [];
   const startedAt = (options.now ?? defaultNow2)();
+  const statsCollector = createStatsCollector(options.now ?? defaultNow2);
   let lastNow = startedAt;
   let running = false;
   let cancelScheduled = null;
@@ -16641,7 +16766,32 @@ async function createWebGpuRenderer(options) {
     const depth2 = surfaceOptions.depth ?? false;
     const color = surfaceOptions.color ?? DEFAULT_SURFACE_COLOR;
     const format = surfaceOptions.format ?? "canvas";
-    const textureId = gpu.createTexture(width, height, format);
+    const isLayerSurface = surfaceOptions.layerTexture !== undefined;
+    if (isLayerSurface) {
+      if (surfaceOptions.layer === undefined) {
+        throw new Error("rune: surface — layerTexture requires layer (which array layer to attach)");
+      }
+      if ((surfaceOptions.colors?.length ?? 0) > 0) {
+        throw new Error("rune: surface — a layer surface cannot carry MRT extras (the layer axis is attachment-0 only)");
+      }
+      if (surfaceOptions.samples !== undefined && surfaceOptions.samples > 1) {
+        throw new Error("rune: surface — a layer surface cannot be multisampled (the MSAA resolve path is 2D-only)");
+      }
+      if (format === "canvas") {
+        throw new Error("rune: surface — a layer surface cannot use the canvas format (arrays store explicit formats)");
+      }
+      const info = gpu.textureInfo(surfaceOptions.layerTexture);
+      if (info.layers < 1) {
+        throw new Error("rune: surface — layerTexture must be an array texture (created with layers)");
+      }
+      if (surfaceOptions.layer < 0 || surfaceOptions.layer >= info.layers) {
+        throw new Error(`rune: surface — layer ${surfaceOptions.layer} out of bounds for ${info.layers} layers`);
+      }
+      if (info.format !== format) {
+        throw new Error(`rune: surface — the layer surface's format '${format}' must match the array texture's storage ('${info.format}')`);
+      }
+    }
+    const textureId = isLayerSurface ? surfaceOptions.layerTexture : gpu.createTexture(width, height, format);
     const extraColors = surfaceOptions.colors ?? [];
     if (extraColors.length > 3) {
       gpu.deleteTexture(textureId);
@@ -16657,7 +16807,7 @@ async function createWebGpuRenderer(options) {
       throw new Error("rune: surface — samples > 1 cannot carry depthTexture on WebGPU (the spec has no depth resolve; " + "depth24plus is not a valid resolveTarget). The still-camera A6 harvest needs samples: 1 — " + "or drop depthTexture and let the reuse decline to the feedback fill.");
     }
     const depthTextureId = surfaceOptions.depthTexture === true && depth2 ? gpu.createTexture(width, height, "depth32float") : undefined;
-    const targetId = gpu.createTarget(textureId, width, height, depth2, color, depthTextureId, samples, extraTextureIds);
+    const targetId = gpu.createTarget(textureId, width, height, depth2, color, depthTextureId, samples, extraTextureIds, surfaceOptions.layer);
     let surfaceDisposed = false;
     const textures = [
       { textureId, width, height },
@@ -16686,7 +16836,8 @@ async function createWebGpuRenderer(options) {
           return;
         surfaceDisposed = true;
         gpu.deleteTarget(targetId);
-        gpu.deleteTexture(textureId);
+        if (!isLayerSurface)
+          gpu.deleteTexture(textureId);
         for (const extraTextureId of extraTextureIds)
           gpu.deleteTexture(extraTextureId);
         if (depthTextureId !== undefined)
@@ -16704,7 +16855,7 @@ async function createWebGpuRenderer(options) {
   function createPassCommand(fragment, passOptions, targetId, resolutionSource) {
     const inputs = Object.entries(passOptions.inputs ?? {});
     const declaredNames = new Set;
-    for (const m of fragment.matchAll(/var\s+(\w+)\s*:\s*texture_2d<f32>/g))
+    for (const m of fragment.matchAll(/var\s+(\w+)\s*:\s*texture_2d(?:_array)?<f32>/g))
       declaredNames.add(m[1]);
     const fedNames = new Set(inputs.map(([name]) => name));
     const missing = [];
@@ -16736,6 +16887,7 @@ async function createWebGpuRenderer(options) {
   }
   function recordIntoWriter(command2, props = {}) {
     command2.record(props, frameCtx, writer);
+    statsCollector.addDrawCall();
   }
   function setDpr(dpr) {
     if (!(dpr > 0) || !Number.isFinite(dpr))
@@ -16767,6 +16919,7 @@ async function createWebGpuRenderer(options) {
       return;
     updateFrameContext(nowMs2);
     transients.beginFrame();
+    statsCollector.beginFrame();
     try {
       epoch.frame(() => {
         options.transport?.sampleAll();
@@ -16784,6 +16937,7 @@ async function createWebGpuRenderer(options) {
         writer.emit(OpCode.EndPass, 0, 0, 0, 0);
         executor.run(writerView(writer));
         uploads.drain();
+        statsCollector.endFrame();
       });
     } catch (error) {
       storm.handle(`frame error: ${error instanceof Error ? error.message : String(error)}`);
@@ -16857,7 +17011,9 @@ async function createWebGpuRenderer(options) {
     feeds.clear();
     gpu.dispose();
   }
-  return { gpu, multiDraw: options.multiDraw ?? true, size, aspect, time, uploads, transients, transport: options.transport ?? null, feed, restoreResources: session !== null ? (options2) => session.restore(options2?.workingSet) : undefined, ensureResident: session !== null ? (resourceId) => session.ensureResident(resourceId) : undefined, evictLRU: session !== null ? (options2) => session.evictLRU(options2) : undefined, residencyStats: session !== null ? () => session.residencyStats() : undefined, command, pass, surface, frame, resize, setDpr, step, start, stop, restart, dispose };
+  return { gpu, multiDraw: options.multiDraw ?? true, size, aspect, time, uploads, transients, transport: options.transport ?? null, feed, get info() {
+    return statsCollector.snapshot();
+  }, restoreResources: session !== null ? (options2) => session.restore(options2?.workingSet) : undefined, ensureResident: session !== null ? (resourceId) => session.ensureResident(resourceId) : undefined, evictLRU: session !== null ? (options2) => session.evictLRU(options2) : undefined, residencyStats: session !== null ? () => session.residencyStats() : undefined, command, pass, surface, frame, resize, setDpr, step, start, stop, restart, dispose };
 }
 var DEFAULT_SURFACE_COLOR = [0.07, 0.08, 0.11, 1];
 function createErrorStorm(report) {
@@ -16955,6 +17111,12 @@ function createRenderer(options) {
     },
     get caps() {
       return caps;
+    },
+    get info() {
+      const innerNow = inner;
+      if (innerNow === null)
+        throw new Error("rune: renderer.info requires .start()");
+      return innerNow.info;
     },
     get transport() {
       return options.transport ?? null;

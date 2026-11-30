@@ -12,7 +12,7 @@ export interface UniformInfo {
   readonly size: number
 }
 
-export type UniformGlType = 'mat4' | 'vec4' | 'vec3' | 'vec2' | 'float' | 'int' | 'sampler2D'
+export type UniformGlType = 'mat4' | 'vec4' | 'vec3' | 'vec2' | 'float' | 'int' | 'sampler2D' | 'sampler2DArray'
 
 export interface GlslReflection {
   readonly uniforms: readonly UniformInfo[]
@@ -28,6 +28,7 @@ const SIZE: Record<UniformGlType, number> = {
   float: 1,
   int: 1,
   sampler2D: 1,
+  sampler2DArray: 1,
 }
 
 export function reflectGlsl(vertex: string, fragment: string): GlslReflection {
@@ -37,7 +38,9 @@ export function reflectGlsl(vertex: string, fragment: string): GlslReflection {
     uniforms: [...scanUniforms(vertex), ...scanUniforms(fragment)],
     attributes: scannedAttributes.map((attr, i) => ({ ...attr, location: pinned[i] ?? attr.location })),
     samplers: [...scanUniforms(vertex), ...scanUniforms(fragment)]
-      .filter(u => u.type === 'sampler2D')
+      // Task 228c — sampler2DArray (the array texture's sampler) rides the
+      // same unit-binding path as sampler2D.
+      .filter(u => u.type === 'sampler2D' || u.type === 'sampler2DArray')
       .map(u => u.name),
   }
 }
@@ -47,7 +50,7 @@ function scanUniforms(source: string): UniformInfo[] {
   // Array uniforms: `uniform mat4 u_bones[52];` — one arena slot of 16×52
   // floats; setUniformMatrix4fv/4fv upload the whole array in one call
   // (the location of `u_bones` names its first element).
-  const re = /uniform\s+(mat4|vec4|vec3|vec2|float|int|sampler2D)\s+(\w+)\s*(?:\[\s*(\d+)\s*\])?\s*;/g
+  const re = /uniform\s+(mat4|vec4|vec3|vec2|float|int|sampler2D|sampler2DArray)\s+(\w+)\s*(?:\[\s*(\d+)\s*\])?\s*;/g
   for (const match of source.matchAll(re)) {
     const type = match[1] as UniformGlType
     const count = match[3] !== undefined ? Number(match[3]) : 1

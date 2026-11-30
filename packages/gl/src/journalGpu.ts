@@ -65,6 +65,8 @@ export function withJournalGpu(gpu: GPUFacade, journal: Journal): GPUFacade {
     // the clear is policy, not a resource declaration).
     setCanvasClearColor: (color, depth) => gpu.setCanvasClearColor(color, depth),
     supportedSampleCounts: () => gpu.supportedSampleCounts(),
+    // Task 228c — textureInfo: a shape query, passthrough.
+    textureInfo: id => gpu.textureInfo(id),
     createTexture: (width, height, format, options) => {
       const id = gpu.createTexture(width, height, format, options)
       // Task 57: format is saved in the op — on replay on WebGPU it is passed as
