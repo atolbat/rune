@@ -3265,3 +3265,49 @@ the drag gate reproduces the pinned numbers EXACTLY (365376/114306/0 px,
 same dark fractions, 0 errors); verify-228d WG smoke PASS; wgdrag-228g
 PASS; the profiler draws stable 2/2/2/6, dragCpu within noise. Cache bust
 v=239.
+
+## Task 228i — THE 30% TARGET (the first quality-for-speed trade, user-ordered)
+
+THE TASK: «увеличить перформанс общий на 30%» — an explicit performance
+goal. The 228a–h passes had exhausted the bit-identical CPU levers (the
+profile: dragCpu 0.2–0.6ms, the cost is the raster), so the remaining
+honest lever is pixel count. THE METRIC: the container mean dragDt over
+the four techs (the GL profiler, SwiftShader). THE BASELINE (re-pinned
+this turn, stable): csm 196.3 / vsm 98.9 / pcf 161 / basic 95.5 — mean
+137.9ms; the target ≤ 96.5.
+
+THE CHANGE: ONE knob — the demo's HDR intermediate resolution. The
+quality ladder (the ?q= param + the coarse-pointer auto-select, both
+backends share the constant): high 900→600, low 600→450→400. The DPR cap
+(dpr≤2) and SHADOW_SIZE 1024 stay (the shadow sharpness — the demo's
+dominant visual feature — untouched; the DPR cap does not move the
+container, DPR 1). The compose upsamples the HDR bilinearly; the first
+step (650) measured −26% (the SwiftShader per-pass fixed costs make the
+scaling sub-linear), 600 landed −33.1%.
+
+THE NUMBERS (A/B on the same code, the profiler per tech): csm 196.3→
+135.9 (−31%), vsm 98.9→67.5 (−32%), pcf 161→98.9 (−39%), basic 95.5→66.7
+(−30%); mean 137.9→92.3 = −33.1% ✓. The idle frames stay at the rAF
+vsync floor (16.7ms, sub-ms CPU). The phone additionally keeps the dpr≤2
+cap (the 3× devices render ~44% fewer pixels than uncapped) and the
+auto-q=low on coarse pointers now lands at HDR 400.
+
+THE IMAGE: the shot dark/mid fractions match the 228e-era baseline within
+noise (csm 0.084/0.81 vs 0.083/0.813; basic 0.081/0.813 vs 0.080/0.815)
+— the scene reads the same, mildly softer. THE NEW CANONICAL PIXEL-GATE
+BASELINE is out-228i-post (the old out-228e-post no longer applies —
+this is a user-ordered quality change, the bit-identical era ends here;
+the structural gates remain). THE DRAG GATE re-pinned: 366278 /
+117858 / idle 0 px, dark fractions 0.084/0.210/0.227, 0 errors — the
+shadows still track the camera, the idle still skips.
+
+THE WG SCARE, RESOLVED: the WG screenshots came back darkFrac 0.984 on
+all four techs — reproduced on the PRE-change code too (stashed A/B): it
+is the container's DOCUMENTED state (shots-228.mjs header: the WG leg
+runs SwiftShader-free, the canvas may stay dark — the GL leg gates the
+pixels, the WG leg gates the compile/errors), not a regression. The WG
+correctness gates: verify-228d smoke PASS (all four techs boot, frames
+tick, 0 GPU errors), wgdrag-228g PASS; the demo code is shared between
+the backends (one HDR_SIZE), the GL pixels prove the shared pipeline.
+
+tsc 0; 2268/2268 tests 0 fail; cache bust v=241.

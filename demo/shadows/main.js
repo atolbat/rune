@@ -29,16 +29,16 @@
 //              (the shadow factor multiplies the light color BEFORE the
 //              irradiance, exactly three.js's directLight.color *= shadow);
 //   compose  — NoToneMapping: plain linear→sRGB, no ACES, no exposure.
-import { createWebGpuRenderer, createWebGL2Renderer } from '../../dist/rune.esm.js?v=239'
-import { createFrequencyArena, mat4LookAt, mat4Multiply, mat4Perspective } from '../../dist/rune-kit.esm.js?v=239'
-import { cube } from '../../dist/rune.esm.js?v=239'
+import { createWebGpuRenderer, createWebGL2Renderer } from '../../dist/rune.esm.js?v=241'
+import { createFrequencyArena, mat4LookAt, mat4Multiply, mat4Perspective } from '../../dist/rune-kit.esm.js?v=241'
+import { cube } from '../../dist/rune.esm.js?v=241'
 import {
   shadowDepthShadersGL, shadowDepthWGSL,
   meshShadersGL, meshShadersWG,
   blurShadersGL, blurWGSL,
   resolveShadersGL, resolveWGSL,
   composeFS_GLSL, composeWGSL,
-} from './shaders.js?v=239'
+} from './shaders.js?v=241'
 
 const MODE_NAMES = { webgl2: 'WebGL2', webgpu: 'WebGPU' }
 const PARAMS = new URLSearchParams(location.search)
@@ -56,11 +56,11 @@ let QUALITY = QUALITY_PARAM === 'low' || QUALITY_PARAM === 'high'
   ? QUALITY_PARAM
   : ((typeof matchMedia !== 'undefined' && matchMedia('(pointer: coarse)').matches) || (typeof screen !== 'undefined' && Math.min(screen.width, screen.height) < 700) ? 'low' : 'high')
 const SHADOW_SIZE = 1024 // the example's shadowMapSize
-let HDR_SIZE = 900
+let HDR_SIZE = 600
 let DPR_CAP = 2
 function applyQuality() {
-  if (QUALITY === 'low') { HDR_SIZE = 600; DPR_CAP = 1.5 }
-  else { HDR_SIZE = 900; DPR_CAP = 2 }
+  if (QUALITY === 'low') { HDR_SIZE = 400; DPR_CAP = 1.5 }
+  else { HDR_SIZE = 600; DPR_CAP = 2 }
 }
 applyQuality()
 
