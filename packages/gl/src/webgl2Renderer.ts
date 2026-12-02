@@ -860,8 +860,20 @@ export function createWebGL2Renderer(options: WebGL2RendererOptions): WebGL2Rend
 
   function frame(callback: (ctx: FrameContext, record: Recorder) => void): FrameHandle {
     frameCallbacks.push(callback)
-    return { cancel: () => removeItem(frameCallbacks, callback) }
+    frameCallbacksVersion++ // Task 228g — the versioned snapshot (see below)
+    return { cancel: () => { removeItem(frameCallbacks, callback); frameCallbacksVersion++ } }
   }
+
+  // Task 228g — the version-guarded callbacks snapshot, the WG leg's Task-145
+  // shape: emitFrameCallbacks() used to spread a fresh [...frameCallbacks]
+  // EVERY frame (the mutation-during-iteration guard) — an array allocated
+  // and torn down 60 times a second for a list that changes once per boot.
+  // frame()/cancel() bump the version; the snapshot rebuilds only when the
+  // callback SET changed. Mid-iteration frame()/cancel() keep the old
+  // semantics: the current frame iterates the snapshot it started with.
+  let frameCallbacksVersion = 0
+  let frameCallbacksSnapshot: Array<(ctx: FrameContext, record: Recorder) => void> = []
+  let frameCallbacksSnapshotVersion = -1
 
   /** Task 216 — THE ADAPTIVE RENDER-SCALE HOOK (the WG twin's contract):
    *  overrides the boot dpr and re-derives the backing store through
@@ -1073,7 +1085,11 @@ export function createWebGL2Renderer(options: WebGL2RendererOptions): WebGL2Rend
   }
 
   function emitFrameCallbacks(): void {
-    for (const callback of [...frameCallbacks]) callback(frameCtx, recordIntoWriter)
+    if (frameCallbacksSnapshotVersion !== frameCallbacksVersion) {
+      frameCallbacksSnapshot = [...frameCallbacks]
+      frameCallbacksSnapshotVersion = frameCallbacksVersion
+    }
+    for (const callback of frameCallbacksSnapshot) callback(frameCtx, recordIntoWriter)
   }
 
   function recordIntoWriter(command: CompiledCommand, props: unknown = {}): void {

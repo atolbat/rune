@@ -12881,8 +12881,15 @@ function createWebGL2Renderer(options) {
   }
   function frame(callback) {
     frameCallbacks.push(callback);
-    return { cancel: () => removeItem(frameCallbacks, callback) };
+    frameCallbacksVersion++;
+    return { cancel: () => {
+      removeItem(frameCallbacks, callback);
+      frameCallbacksVersion++;
+    } };
   }
+  let frameCallbacksVersion = 0;
+  let frameCallbacksSnapshot = [];
+  let frameCallbacksSnapshotVersion = -1;
   function setDpr(dpr) {
     if (!(dpr > 0) || !Number.isFinite(dpr))
       return;
@@ -13018,7 +13025,11 @@ function createWebGL2Renderer(options) {
     lastNow = nowMs2;
   }
   function emitFrameCallbacks() {
-    for (const callback of [...frameCallbacks])
+    if (frameCallbacksSnapshotVersion !== frameCallbacksVersion) {
+      frameCallbacksSnapshot = [...frameCallbacks];
+      frameCallbacksSnapshotVersion = frameCallbacksVersion;
+    }
+    for (const callback of frameCallbacksSnapshot)
       callback(frameCtx, recordIntoWriter);
   }
   function recordIntoWriter(command2, props = {}) {

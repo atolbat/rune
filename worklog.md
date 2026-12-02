@@ -3230,3 +3230,38 @@ tech (every frame re-opens the cached graphs) → 4/4 PASS, 0 GPU errors,
 0 storm pauses. The GL profiler: draws stable 2/2/2/6, cpu/dt within the
 container noise (the hoists are allocation-only wins — the benefit is the
 phone's GC, not the container's wall clock). Cache bust v=238.
+
+## Task 228h — THE SECOND AUDIT PASS (+ the history recovery)
+
+THE RECYCLE: the sandbox rebuilt the repo snapshot mid-turn — local HEAD
+fell back to 228c (017d2d2) while GitHub kept the full 228d-g line (pushed
+21d8075; verified via fetch). Recovery: the two turn edits saved as a patch,
+`git reset --hard origin/dev` restored the true history (2268 tests back),
+the patch re-applied clean. No work lost — the lesson: after any
+environment anomaly, `git fetch` + compare against origin BEFORE trusting
+the local log.
+
+THE SECOND-PASS AUDIT (the demo asked-for): the demo shaders are tight —
+the cascade pick is an early-exit chain (one transform per pixel, no
+4-matrix loop), the VSM blur is one sample per tap with const-bounded
+loops, the Vogel PCF is a fixed 5-tap disk; command.record iterates the
+flat fields array into preallocated arena slots (no per-record allocs);
+syncCanvasState reads properties + a 64-frame DPR poll (no layout thrash);
+the GL error drain is throttled to every 8th frame; updateFrameContext
+mutates a shared ctx. THE FINDING: the GL renderer's emitFrameCallbacks
+spread a fresh [...frameCallbacks] EVERY frame — an array allocated and
+torn down 60 times a second for a list that changes once per boot (the WG
+leg already snapshot-versions this since Task 145). THE FIX: the GL leg
+gets the same versioned snapshot — frame()/cancel() bump a version, the
+snapshot rebuilds only when the callback SET changed, the mid-iteration
+mutation semantics preserved (the current frame iterates the snapshot it
+started with). Plus the demo stop() disposed mapPass/blurredSurf twice
+(harmless — dispose is idempotent — but sloppy): the duplicates removed.
+
+THE VERIFICATION: tsc 0; 2268/2268 tests; the pixel gates 0 px maxdelta 0
+vs the 228e baseline on all four techs (the first CSM shot was the known
+boot-race black flake — darkFrac 0.99, the re-run clean 0.083/GATE PASS);
+the drag gate reproduces the pinned numbers EXACTLY (365376/114306/0 px,
+same dark fractions, 0 errors); verify-228d WG smoke PASS; wgdrag-228g
+PASS; the profiler draws stable 2/2/2/6, dragCpu within noise. Cache bust
+v=239.

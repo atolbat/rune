@@ -29,16 +29,16 @@
 //              (the shadow factor multiplies the light color BEFORE the
 //              irradiance, exactly three.js's directLight.color *= shadow);
 //   compose  — NoToneMapping: plain linear→sRGB, no ACES, no exposure.
-import { createWebGpuRenderer, createWebGL2Renderer } from '../../dist/rune.esm.js?v=238'
-import { createFrequencyArena, mat4LookAt, mat4Multiply, mat4Perspective } from '../../dist/rune-kit.esm.js?v=238'
-import { cube } from '../../dist/rune.esm.js?v=238'
+import { createWebGpuRenderer, createWebGL2Renderer } from '../../dist/rune.esm.js?v=239'
+import { createFrequencyArena, mat4LookAt, mat4Multiply, mat4Perspective } from '../../dist/rune-kit.esm.js?v=239'
+import { cube } from '../../dist/rune.esm.js?v=239'
 import {
   shadowDepthShadersGL, shadowDepthWGSL,
   meshShadersGL, meshShadersWG,
   blurShadersGL, blurWGSL,
   resolveShadersGL, resolveWGSL,
   composeFS_GLSL, composeWGSL,
-} from './shaders.js?v=238'
+} from './shaders.js?v=239'
 
 const MODE_NAMES = { webgl2: 'WebGL2', webgpu: 'WebGPU' }
 const PARAMS = new URLSearchParams(location.search)
@@ -1027,8 +1027,6 @@ function wire(renderer, canvas, seq) {
       else { mapArrHandle.dispose(); blurArrHandle.dispose() }
     }
     hdrSurf.dispose()
-    if (mapPass) mapPass.dispose()
-    if (blurredSurf) blurredSurf.dispose()
     if (resA) resA.dispose()
     if (resB) resB.dispose()
   }
