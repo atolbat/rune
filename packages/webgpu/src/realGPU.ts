@@ -158,6 +158,21 @@ export async function createRealGPU(
   // user-facing handle.
   const vertexBuffers = new Map<Float32Array | Int16Array | Int8Array, GPUBuffer>()
   const textureBindGroups = new Map<string, GPUBindGroup>()
+  // Task 228g — THE OFFSCREEN PASS-DESCRIPTOR CACHE (see bindTarget): the
+  // assembled GPURenderPassDescriptor per (targetId, clear) with the view
+  // identity fingerprint — a re-created/expanded view set rebuilds, the
+  // steady state reuses the graph verbatim.
+  const passDescriptorCache = new Map<number, {
+    descriptor: GPURenderPassDescriptor
+    colorView: GPUTextureView
+    resolveTarget: GPUTextureView | null
+    depthView: GPUTextureView | null
+    extraViews: readonly (GPUTextureView | null)[]
+    clearR: number
+    clearG: number
+    clearB: number
+    clearA: number
+  }>()
   const targets = new Map<number, {
     view: GPUTextureView
     /** Task 228c — the array layer this target renders into (a layer
@@ -1625,6 +1640,10 @@ export async function createRealGPU(
     // (the canvas and single-target passes leave it empty — the shared
     // declaration resets it at every bindTarget).
     let targetExtraColorViews: GPURenderPassColorAttachment[] = []
+    // Task 228g — the assembled pass descriptor: a fresh graph on the canvas
+    // leg (the swapchain view is per-frame), a cached REUSED graph for the
+    // offscreen targets (see the cache below).
+    let passDescriptor!: GPURenderPassDescriptor
     if (targetId === 0) {
       // Task 219 — THE CANVAS-PASS LAW: see the guard's declaration. The
       // count resets at every submit (a NEW frame's present cycle begins).
@@ -1668,85 +1687,148 @@ export async function createRealGPU(
           depthStoreOp: 'store',
         } : undefined
       }
+      passDescriptor = {
+        colorAttachments: [{
+          view: colorView,
+          resolveTarget,
+          clearValue,
+          loadOp,
+          storeOp,
+        }, ...targetExtraColorViews],
+        depthStencilAttachment: depthAttachment,
+      }
     } else {
       const target = targets.get(targetId)
       if (target === undefined) { passSamples = 1; return }
-      // The target's clear color serves BOTH shapes: the 1x attachment's
-      // clear and the 4x attachment's clear (the resolve carries the
-      // cleared samples into the caller's texture on an empty pass).
-      clearValue = { r: target.color[0], g: target.color[1], b: target.color[2], a: target.color[3] }
-      // Task 220 — THE MSAA SURFACE PASS: render into the 4x color twin,
-      // RESOLVE into the caller's own 1x texture (resolveTarget — the
-      // resolve is part of the pass, landing when the pass ends; one pass,
-      // one resolve — the healthy single-resolve shape of the Task-219
-      // isolation matrix, now pointed at a surface instead of the canvas).
-      // Task 221 — THE SURFACE-PASS STORE LAW (the phone field report's
-      // «опять тёмный экран»): a surface target is RE-OPENED BY DESIGN —
-      // the drawMesh tape contract ENDS its pass (the compute bricks
-      // refuse to run under an open render pass), and the next brick
-      // re-binds the SAME target with loadOp:'load' (the walker's own
-      // frame: terrain-color ends its pass, the crowd's color pass re-opens
-      // the surface to merge over it). storeOp:'discard' — the 220 shape —
-      // left those re-opens reading DISCARDED samples: spec-legal,
-      // contents UNDEFINED, «black screens on mobile tilers, garbage on
-      // desktops» (the canvas-pass law's own words — the exact class it
-      // was written against, re-grown on the surface). The discard
-      // optimization is legal ONLY under a PROVEN one-pass contract; a
-      // surface has none (any caller may end and re-open), so the 4x
-      // samples STORE at every pass end and every loadOp:'load' re-open
-      // reads real pixels. The resolve still lands at each pass end — the
-      // later resolve overwrites the earlier whole-surface blit, idempotent.
-      // The DEPTH twin already stored (depthStoreOp:'store' — the 220 code
-      // got the depth right and the color wrong); only the color changes.
       // The pipeline variant axis (Task 198) keys on passSamples — the 4x
       // twins compile lazily, exactly like the canvas-MSAA era's.
       passSamples = target.samples
-      if (target.samples > 1 && target.msaaColorView !== null) {
-        colorView = target.msaaColorView
-        resolveTarget = target.view
-        storeOp = 'store'
-        depthAttachment = target.msaaDepthView !== null ? {
-          view: target.msaaDepthView,
-          depthClearValue: 1,
-          depthLoadOp: loadOp,
-          depthStoreOp: 'store',
-        } : undefined
-      } else {
-        colorView = target.view
-        depthAttachment = target.depthView !== null ? {
-          view: target.depthView,
-          depthClearValue: 1,
-          depthLoadOp: loadOp,
-          depthStoreOp: 'store',
-        } : undefined
-      }
-      // Task 227 — MRT: the extra attachments ride the SAME clear/load/
-      // store discipline as attachment 0 (the write-all shape — a
-      // per-attachment load policy is a future axis). The MSAA legs get
-      // their own 4x twins with per-attachment resolve targets.
-      const extraColorViews: GPURenderPassColorAttachment[] = []
+      // Task 228g — THE OFFSCREEN PASS-DESCRIPTOR CACHE. The descriptor
+      // object graph (the color attachment object + the depth attachment +
+      // the arrays) was rebuilt on EVERY pass open — the demo's CSM drag
+      // frame re-opens 4 shadow layers + the hdr target (+ the blur pair on
+      // vsm): ~7 graphs per frame, ~40 short-lived objects of GC churn on
+      // the phone. The offscreen views and clear color are stable per target
+      // (a resize/dispose re-creates the views — the identity fingerprint
+      // below catches it and rebuilds), so the assembled descriptor is
+      // cached per (target, clear) and REUSED: beginRenderPass reads the
+      // descriptor synchronously at the call, the reuse is spec-clean (the
+      // three.js pass-state pattern). The canvas leg stays fresh — its
+      // swapchain view is per-frame by spec.
+      const cacheKey = targetId * 2 + (clear ? 1 : 0)
+      const cachedPass = passDescriptorCache.get(cacheKey)
+      const extraViewsNow: (GPUTextureView | null)[] = []
       for (let e = 0; e < target.extraViews.length; e++) {
-        const extraView = target.extraViews[e]
-        const extraMsaaView = target.extraMsaaViews[e] ?? null
-        extraColorViews.push(extraMsaaView !== null
-          ? { view: extraMsaaView, resolveTarget: extraView, clearValue, loadOp, storeOp }
-          : { view: extraView, clearValue, loadOp, storeOp })
+        extraViewsNow.push(target.extraMsaaViews[e] ?? null)
       }
-      targetExtraColorViews = extraColorViews
+      const colorViewNow = target.samples > 1 && target.msaaColorView !== null ? target.msaaColorView : target.view
+      const depthViewNow = (target.samples > 1 ? (target.msaaDepthView ?? null) : (target.depthView ?? null))
+      const reuse = cachedPass !== undefined
+        && cachedPass.colorView === colorViewNow
+        && (cachedPass.resolveTarget ?? null) === (target.samples > 1 && target.msaaColorView !== null ? target.view : null)
+        && cachedPass.depthView === depthViewNow
+        && cachedPass.clearR === target.color[0] && cachedPass.clearG === target.color[1]
+        && cachedPass.clearB === target.color[2] && cachedPass.clearA === target.color[3]
+        && cachedPass.extraViews.length === extraViewsNow.length
+      if (reuse) {
+        for (let e = 0; e < extraViewsNow.length; e++) {
+          if (cachedPass!.extraViews[e] !== extraViewsNow[e]) { passDescriptorCache.delete(cacheKey); break }
+        }
+      }
+      const stillCached = passDescriptorCache.get(cacheKey)
+      if (stillCached !== undefined) {
+        passDescriptor = stillCached.descriptor
+      } else {
+        // The target's clear color serves BOTH shapes: the 1x attachment's
+        // clear and the 4x attachment's clear (the resolve carries the
+        // cleared samples into the caller's texture on an empty pass).
+        const clearValue: GPUColor = { r: target.color[0], g: target.color[1], b: target.color[2], a: target.color[3] }
+        // Task 220 — THE MSAA SURFACE PASS: render into the 4x color twin,
+        // RESOLVE into the caller's own 1x texture (resolveTarget — the
+        // resolve is part of the pass, landing when the pass ends; one pass,
+        // one resolve — the healthy single-resolve shape of the Task-219
+        // isolation matrix, now pointed at a surface instead of the canvas).
+        // Task 221 — THE SURFACE-PASS STORE LAW (the phone field report's
+        // «опять тёмный экран»): a surface target is RE-OPENED BY DESIGN —
+        // the drawMesh tape contract ENDS its pass (the compute bricks
+        // refuse to run under an open render pass), and the next brick
+        // re-binds the SAME target with loadOp:'load' (the walker's own
+        // frame: terrain-color ends its pass, the crowd's color pass re-opens
+        // the surface to merge over it). storeOp:'discard' — the 220 shape —
+        // left those re-opens reading DISCARDED samples: spec-legal,
+        // contents UNDEFINED, «black screens on mobile tilers, garbage on
+        // desktops» (the canvas-pass law's own words — the exact class it
+        // was written against, re-grown on the surface). The discard
+        // optimization is legal ONLY under a PROVEN one-pass contract; a
+        // surface has none (any caller may end and re-open), so the 4x
+        // samples STORE at every pass end and every loadOp:'load' re-open
+        // reads real pixels. The resolve still lands at each pass end — the
+        // later resolve overwrites the earlier whole-surface blit, idempotent.
+        // The DEPTH twin already stored (depthStoreOp:'store' — the 220 code
+        // got the depth right and the color wrong); only the color changes.
+        // The pipeline variant axis (Task 198) keys on passSamples — the 4x
+        // twins compile lazily, exactly like the canvas-MSAA era's.
+        let depthAttachment: GPURenderPassDepthStencilAttachment | undefined
+        let resolveTarget: GPUTextureView | undefined
+        let colorView: GPUTextureView
+        if (target.samples > 1 && target.msaaColorView !== null) {
+          colorView = target.msaaColorView
+          resolveTarget = target.view
+          depthAttachment = target.msaaDepthView !== null ? {
+            view: target.msaaDepthView,
+            depthClearValue: 1,
+            depthLoadOp: loadOp,
+            depthStoreOp: 'store',
+          } : undefined
+        } else {
+          colorView = target.view
+          depthAttachment = target.depthView !== null ? {
+            view: target.depthView,
+            depthClearValue: 1,
+            depthLoadOp: loadOp,
+            depthStoreOp: 'store',
+          } : undefined
+        }
+        // Task 227 — MRT: the extra attachments ride the SAME clear/load/
+        // store discipline as attachment 0 (the write-all shape — a
+        // per-attachment load policy is a future axis). The MSAA legs get
+        // their own 4x twins with per-attachment resolve targets.
+        const extraColorViews: GPURenderPassColorAttachment[] = []
+        for (let e = 0; e < target.extraViews.length; e++) {
+          const extraView = target.extraViews[e]
+          const extraMsaaView = target.extraMsaaViews[e] ?? null
+          extraColorViews.push(extraMsaaView !== null
+            ? { view: extraMsaaView, resolveTarget: extraView, clearValue, loadOp, storeOp }
+            : { view: extraView, clearValue, loadOp, storeOp })
+        }
+        targetExtraColorViews = extraColorViews
+        passDescriptor = {
+          colorAttachments: [{
+            view: colorView,
+            resolveTarget,
+            clearValue,
+            loadOp,
+            storeOp,
+          }, ...extraColorViews],
+          depthStencilAttachment: depthAttachment,
+        }
+        passDescriptorCache.set(cacheKey, {
+          descriptor: passDescriptor,
+          colorView,
+          resolveTarget: resolveTarget ?? null,
+          depthView: (depthAttachment?.view as GPUTextureView | undefined) ?? null,
+          extraViews: extraViewsNow,
+          clearR: target.color[0], clearG: target.color[1], clearB: target.color[2], clearA: target.color[3],
+        })
+      }
     }
-    pass = encoder.beginRenderPass({
-      colorAttachments: [{
-        view: colorView,
-        resolveTarget,
-        clearValue,
-        loadOp,
-        storeOp,
-      }, ...targetExtraColorViews],
-      depthStencilAttachment: depthAttachment,
-    })
+    pass = encoder.beginRenderPass(passDescriptor)
     // Task 172 — the pass's depth presence drives the pipeline variant (see
     // passHasDepth's declaration): the first usePipeline after this re-picks.
-    passHasDepth = depthAttachment !== undefined
+    // Task 228g — read off the DESCRIPTOR: the offscreen leg's attachment
+    // objects live inside the (cached) descriptor graph — the outer canvas
+    // locals would carry the previous canvas pass's stale shape.
+    passHasDepth = passDescriptor.depthStencilAttachment !== undefined
     // BEGIN stamp AFTER beginRenderPass: writeTimestamp(querySet, BEGIN_INDEX)
     if (timerHandle !== null) timerHandle.onBeginPass(pass)
     // New pass — the pipeline and its variant are set anew (usePipeline);

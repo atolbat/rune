@@ -14312,6 +14312,7 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
   const pipelineRecords = [undefined];
   const vertexBuffers = new Map;
   const textureBindGroups = new Map;
+  const passDescriptorCache = new Map;
   const targets = new Map;
   const targetExtraTextureIds = new Map;
   let nextTextureId = 1;
@@ -15082,6 +15083,7 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
     let depthAttachment;
     let clearValue;
     let targetExtraColorViews = [];
+    let passDescriptor;
     if (targetId === 0) {
       if (canvasAntialias && canvasPassesThisSubmit >= 1) {
         throw new Error("rune: the canvas-pass law — a SECOND render pass on the canvas in one submit under antialias. " + "The MSAA path discards the 4x texture at every pass end (the resolve already carried the pixels); " + "a following loadOp:load reads UNDEFINED contents and the second resolve overwrites the first pass — " + "black screens on mobile tilers, garbage on desktops. Render your layers into an offscreen surface " + "and present with ONE blit pass (device.blitToCanvas), or boot the renderer with antialias: false.");
@@ -15109,52 +15111,98 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
           depthStoreOp: "store"
         } : undefined;
       }
+      passDescriptor = {
+        colorAttachments: [{
+          view: colorView,
+          resolveTarget,
+          clearValue,
+          loadOp,
+          storeOp
+        }, ...targetExtraColorViews],
+        depthStencilAttachment: depthAttachment
+      };
     } else {
       const target = targets.get(targetId);
       if (target === undefined) {
         passSamples = 1;
         return;
       }
-      clearValue = { r: target.color[0], g: target.color[1], b: target.color[2], a: target.color[3] };
       passSamples = target.samples;
-      if (target.samples > 1 && target.msaaColorView !== null) {
-        colorView = target.msaaColorView;
-        resolveTarget = target.view;
-        storeOp = "store";
-        depthAttachment = target.msaaDepthView !== null ? {
-          view: target.msaaDepthView,
-          depthClearValue: 1,
-          depthLoadOp: loadOp,
-          depthStoreOp: "store"
-        } : undefined;
-      } else {
-        colorView = target.view;
-        depthAttachment = target.depthView !== null ? {
-          view: target.depthView,
-          depthClearValue: 1,
-          depthLoadOp: loadOp,
-          depthStoreOp: "store"
-        } : undefined;
-      }
-      const extraColorViews = [];
+      const cacheKey = targetId * 2 + (clear ? 1 : 0);
+      const cachedPass = passDescriptorCache.get(cacheKey);
+      const extraViewsNow = [];
       for (let e = 0;e < target.extraViews.length; e++) {
-        const extraView = target.extraViews[e];
-        const extraMsaaView = target.extraMsaaViews[e] ?? null;
-        extraColorViews.push(extraMsaaView !== null ? { view: extraMsaaView, resolveTarget: extraView, clearValue, loadOp, storeOp } : { view: extraView, clearValue, loadOp, storeOp });
+        extraViewsNow.push(target.extraMsaaViews[e] ?? null);
       }
-      targetExtraColorViews = extraColorViews;
+      const colorViewNow = target.samples > 1 && target.msaaColorView !== null ? target.msaaColorView : target.view;
+      const depthViewNow = target.samples > 1 ? target.msaaDepthView ?? null : target.depthView ?? null;
+      const reuse = cachedPass !== undefined && cachedPass.colorView === colorViewNow && (cachedPass.resolveTarget ?? null) === (target.samples > 1 && target.msaaColorView !== null ? target.view : null) && cachedPass.depthView === depthViewNow && cachedPass.clearR === target.color[0] && cachedPass.clearG === target.color[1] && cachedPass.clearB === target.color[2] && cachedPass.clearA === target.color[3] && cachedPass.extraViews.length === extraViewsNow.length;
+      if (reuse) {
+        for (let e = 0;e < extraViewsNow.length; e++) {
+          if (cachedPass.extraViews[e] !== extraViewsNow[e]) {
+            passDescriptorCache.delete(cacheKey);
+            break;
+          }
+        }
+      }
+      const stillCached = passDescriptorCache.get(cacheKey);
+      if (stillCached !== undefined) {
+        passDescriptor = stillCached.descriptor;
+      } else {
+        const clearValue2 = { r: target.color[0], g: target.color[1], b: target.color[2], a: target.color[3] };
+        let depthAttachment2;
+        let resolveTarget2;
+        let colorView2;
+        if (target.samples > 1 && target.msaaColorView !== null) {
+          colorView2 = target.msaaColorView;
+          resolveTarget2 = target.view;
+          depthAttachment2 = target.msaaDepthView !== null ? {
+            view: target.msaaDepthView,
+            depthClearValue: 1,
+            depthLoadOp: loadOp,
+            depthStoreOp: "store"
+          } : undefined;
+        } else {
+          colorView2 = target.view;
+          depthAttachment2 = target.depthView !== null ? {
+            view: target.depthView,
+            depthClearValue: 1,
+            depthLoadOp: loadOp,
+            depthStoreOp: "store"
+          } : undefined;
+        }
+        const extraColorViews = [];
+        for (let e = 0;e < target.extraViews.length; e++) {
+          const extraView = target.extraViews[e];
+          const extraMsaaView = target.extraMsaaViews[e] ?? null;
+          extraColorViews.push(extraMsaaView !== null ? { view: extraMsaaView, resolveTarget: extraView, clearValue: clearValue2, loadOp, storeOp } : { view: extraView, clearValue: clearValue2, loadOp, storeOp });
+        }
+        targetExtraColorViews = extraColorViews;
+        passDescriptor = {
+          colorAttachments: [{
+            view: colorView2,
+            resolveTarget: resolveTarget2,
+            clearValue: clearValue2,
+            loadOp,
+            storeOp
+          }, ...extraColorViews],
+          depthStencilAttachment: depthAttachment2
+        };
+        passDescriptorCache.set(cacheKey, {
+          descriptor: passDescriptor,
+          colorView: colorView2,
+          resolveTarget: resolveTarget2 ?? null,
+          depthView: depthAttachment2?.view ?? null,
+          extraViews: extraViewsNow,
+          clearR: target.color[0],
+          clearG: target.color[1],
+          clearB: target.color[2],
+          clearA: target.color[3]
+        });
+      }
     }
-    pass = encoder.beginRenderPass({
-      colorAttachments: [{
-        view: colorView,
-        resolveTarget,
-        clearValue,
-        loadOp,
-        storeOp
-      }, ...targetExtraColorViews],
-      depthStencilAttachment: depthAttachment
-    });
-    passHasDepth = depthAttachment !== undefined;
+    pass = encoder.beginRenderPass(passDescriptor);
+    passHasDepth = passDescriptor.depthStencilAttachment !== undefined;
     if (timerHandle !== null)
       timerHandle.onBeginPass(pass);
     currentPipelineId = -1;

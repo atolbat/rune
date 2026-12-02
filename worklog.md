@@ -3183,3 +3183,50 @@ THE PIXEL LAW: the post shots differ from the 228e state in 0 pixels
 maxdelta 0 on all four techs. verify-228d (the WG smoke): all four
 techs boot, 0 GPU errors, 0 storm pauses. THE WGSL AUDIT: OK ×4. Cache
 bust v=237.
+
+## Task 228g — THE ALGORITHMIC AUDIT: the hot path's allocation spine
+
+THE AUDIT (the profile said the active frame's CPU is tiny and the cost is
+the raster — so the deep target moved to what the CPU work FEEDS: per-frame
+allocation churn on the phone's GC): the CSM fit ran on every camera-move
+frame with ~60 fresh allocations — CSMFrustum.toSpace replaced its slots
+with 8 fresh mat4Vec4 arrays per call (32/frame), the min/max loop built a
+fresh two-element array per corner (16/frame), the center/unproject/
+lightTarget triples added 12 more; orbitEye returned a fresh 3-array per
+frame; the mesh record built a fresh `{ mvp: vp }` per frame. On the WG
+facade the audit found the pass-descriptor graph rebuilt on EVERY bindTarget
+— the CSM drag frame re-opens 4 shadow layers + the hdr target (+ the blur
+pair): ~7 descriptor graphs/frame, ~40 short-lived objects. (The GL uniform
+locations were already cached — Task 163; no finding.)
+
+FIX 1 — THE DEMO'S FIT IS ALLOCATION-FREE (demo/shadows/main.js):
+mat4Vec4Into (the writing twin — the same math, the output lands in the
+caller's array), toSpace writes into the constructor's PREALLOCATED points,
+the min/max loop indexes directly, the center/lightTarget ride module
+scratch (_centerIn/_center/_lightTarget), orbitEye fills _eye, the mesh
+record's props object is hoisted (vp's identity is stable — mat4Multiply
+writes into it; the props are read synchronously at record time).
+
+FIX 2 — THE OFFSCREEN PASS-DESCRIPTOR CACHE (packages/webgpu/src/realGPU.ts
+bindTarget): the assembled GPURenderPassDescriptor per (targetId, clear) is
+CACHED and REUSED — beginRenderPass reads the descriptor synchronously at
+the call, the reuse is spec-clean (the three.js pass-state pattern). The
+identity fingerprint (color/resolve/depth/extra views + the clear color)
+catches a re-created/expanded view set and rebuilds. The canvas leg stays
+fresh (the swapchain view is per-frame by spec). passHasDepth now reads off
+the DESCRIPTOR (the offscreen leg's attachment objects live inside the
+cached graph — the outer canvas locals would carry the previous canvas
+pass's stale shape). passSamples kept on the offscreen leg (the variant
+axis).
+
+THE VERIFICATION: tsc 0; 2268/2268 tests; the pixel gates differ from the
+228e baseline in 0 pixels maxdelta 0 on all four techs (the fit hoists are
+bit-identical — the CSM mat0 rides the pixels); the drag gate reproduces
+the pinned numbers EXACTLY (365376 px on drag, 114306 on zoom, idle
+stability 0, the same dark fractions, 0 page errors); verify-228d (the WG
+smoke) 4/4 boot, 0 GPU errors; the WGSL audit OK ×4. NEW scripts/
+wgdrag-228g.mjs — the WG descriptor-cache drag probe: 40 drag frames per
+tech (every frame re-opens the cached graphs) → 4/4 PASS, 0 GPU errors,
+0 storm pauses. The GL profiler: draws stable 2/2/2/6, cpu/dt within the
+container noise (the hoists are allocation-only wins — the benefit is the
+phone's GC, not the container's wall clock). Cache bust v=238.

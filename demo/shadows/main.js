@@ -29,16 +29,16 @@
 //              (the shadow factor multiplies the light color BEFORE the
 //              irradiance, exactly three.js's directLight.color *= shadow);
 //   compose  — NoToneMapping: plain linear→sRGB, no ACES, no exposure.
-import { createWebGpuRenderer, createWebGL2Renderer } from '../../dist/rune.esm.js?v=237'
-import { createFrequencyArena, mat4LookAt, mat4Multiply, mat4Perspective } from '../../dist/rune-kit.esm.js?v=237'
-import { cube } from '../../dist/rune.esm.js?v=237'
+import { createWebGpuRenderer, createWebGL2Renderer } from '../../dist/rune.esm.js?v=238'
+import { createFrequencyArena, mat4LookAt, mat4Multiply, mat4Perspective } from '../../dist/rune-kit.esm.js?v=238'
+import { cube } from '../../dist/rune.esm.js?v=238'
 import {
   shadowDepthShadersGL, shadowDepthWGSL,
   meshShadersGL, meshShadersWG,
   blurShadersGL, blurWGSL,
   resolveShadersGL, resolveWGSL,
   composeFS_GLSL, composeWGSL,
-} from './shaders.js?v=237'
+} from './shaders.js?v=238'
 
 const MODE_NAMES = { webgl2: 'WebGL2', webgpu: 'WebGPU' }
 const PARAMS = new URLSearchParams(location.search)
@@ -187,14 +187,16 @@ let dist = INIT.dist
 let dragging = false
 let lastX = 0
 let lastY = 0
+// Task 228g — the eye lands in a preallocated scratch (a fresh 3-array per
+// frame fed the GC for nothing; the caller copies the scalars out at once)
+const _eye = [0, 0, 0]
 function orbitEye() {
   const s = Math.sin(pitch)
   const c = Math.cos(pitch)
-  return [
-    TARGET[0] + dist * s * Math.cos(yaw),
-    TARGET[1] + dist * c,
-    TARGET[2] + dist * s * Math.sin(yaw),
-  ]
+  _eye[0] = TARGET[0] + dist * s * Math.cos(yaw)
+  _eye[1] = TARGET[1] + dist * c
+  _eye[2] = TARGET[2] + dist * s * Math.sin(yaw)
+  return _eye
 }
 
 shell.log.info(`WebGPU: ${typeof navigator !== 'undefined' && 'gpu' in navigator ? 'present' : 'missing'} · WebGL2: ${typeof WebGL2RenderingContext !== 'undefined' ? 'present' : 'missing'}`)
@@ -365,6 +367,20 @@ function mat4Vec4(m, v) {
   return w !== 0 ? [x / w, y / w, z / w] : [x, y, z]
 }
 
+// Task 228g — the writing twin (the same math, the output lands in the
+// caller's array): the CSM fit ran on every camera-move frame and its point
+// transforms allocated fresh arrays per cascade — the hoisted scratch shape
+// of the rest of the fit (the orientation, _cameraToLight) was undermined by
+// 60+ allocations per drag frame. No math changes.
+function mat4Vec4Into(out, m, v) {
+  const x = m[0] * v[0] + m[4] * v[1] + m[8] * v[2] + m[12] * (v[3] ?? 1)
+  const y = m[1] * v[0] + m[5] * v[1] + m[9] * v[2] + m[13] * (v[3] ?? 1)
+  const z = m[2] * v[0] + m[6] * v[1] + m[10] * v[2] + m[14] * (v[3] ?? 1)
+  const w = m[3] * v[0] + m[7] * v[1] + m[11] * v[2] + m[15] * (v[3] ?? 1)
+  if (w !== 0) { out[0] = x / w; out[1] = y / w; out[2] = z / w } else { out[0] = x; out[1] = y; out[2] = z }
+  return out
+}
+
 // the three.js Matrix4.lookAt: the light-orientation basis (an ORIENTATION
 // matrix, not a view): z = eye − target, x = up×z, y = z×x, translation eye
 function orientLookAt(out, eye, target, up) {
@@ -429,9 +445,13 @@ class CSMFrustum {
   }
 
   toSpace(cameraMatrix, target) {
+    // Task 228g — the target's points are the constructor's PREALLOCATED
+    // arrays: the fit writes INTO them. The hoisted _lightSpace frustum
+    // was re-filling its slots with 8 fresh arrays per call (4 cascades →
+    // 32 per drag frame of pure GC churn).
     for (let i = 0; i < 4; i++) {
-      target.near[i] = mat4Vec4(cameraMatrix, this.near[i])
-      target.far[i] = mat4Vec4(cameraMatrix, this.far[i])
+      mat4Vec4Into(target.near[i], cameraMatrix, this.near[i])
+      mat4Vec4Into(target.far[i], cameraMatrix, this.far[i])
     }
   }
 }
@@ -514,6 +534,11 @@ mat4Invert(_orientationInv, _orientation)
 const _cameraToLight = new Float32Array(16)
 const _cameraWorld = new Float32Array(16)
 const _lightSpace = new CSMFrustum()
+// Task 228g — the fit's point scratch (the center/unproject/lightTarget
+// triples allocated 3 arrays per cascade per call before)
+const _centerIn = [0, 0, 0]
+const _center = [0, 0, 0]
+const _lightTarget = [0, 0, 0]
 function csmUpdate(csm, view) {
   mat4Invert(_cameraWorld, view)
   mat4Multiply(_cameraToLight, _orientationInv, _cameraWorld)
@@ -522,12 +547,18 @@ function csmUpdate(csm, view) {
     const texelHeight = (csm.ortho[i][2] - csm.ortho[i][3]) / csm.shadowMapSize
     csm.frustums[i].toSpace(_cameraToLight, _lightSpace)
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity
+    // Task 228g — the direct-indexed min/max: the old form built a fresh
+    // two-element array per corner (`for (const v of [near[j], far[j]])`)
+    // — 16 allocations per call on top of the point transforms.
     for (let j = 0; j < 4; j++) {
-      for (const v of [_lightSpace.near[j], _lightSpace.far[j]]) {
-        minX = Math.min(minX, v[0]); maxX = Math.max(maxX, v[0])
-        minY = Math.min(minY, v[1]); maxY = Math.max(maxY, v[1])
-        minZ = Math.min(minZ, v[2]); maxZ = Math.max(maxZ, v[2])
-      }
+      let v = _lightSpace.near[j]
+      minX = Math.min(minX, v[0]); maxX = Math.max(maxX, v[0])
+      minY = Math.min(minY, v[1]); maxY = Math.max(maxY, v[1])
+      minZ = Math.min(minZ, v[2]); maxZ = Math.max(maxZ, v[2])
+      v = _lightSpace.far[j]
+      minX = Math.min(minX, v[0]); maxX = Math.max(maxX, v[0])
+      minY = Math.min(minY, v[1]); maxY = Math.max(maxY, v[1])
+      minZ = Math.min(minZ, v[2]); maxZ = Math.max(maxZ, v[2])
     }
     const cx = (minX + maxX) / 2
     const cy = (minY + maxY) / 2
@@ -536,9 +567,12 @@ function csmUpdate(csm, view) {
     const sx = Math.floor(cx / texelWidth) * texelWidth
     const sy = Math.floor(cy / texelHeight) * texelHeight
     // back to the world space through the orientation matrix
-    const center = mat4Vec4(_orientation, [sx, sy, cz])
-    const lightTarget = [center[0] + LIGHT_DIR[0], center[1] + LIGHT_DIR[1], center[2] + LIGHT_DIR[2]]
-    mat4LookAt(csm.lightViews[i], center[0], center[1], center[2], lightTarget[0], lightTarget[1], lightTarget[2], 0, 1, 0)
+    _centerIn[0] = sx; _centerIn[1] = sy; _centerIn[2] = cz
+    mat4Vec4Into(_center, _orientation, _centerIn)
+    _lightTarget[0] = _center[0] + LIGHT_DIR[0]
+    _lightTarget[1] = _center[1] + LIGHT_DIR[1]
+    _lightTarget[2] = _center[2] + LIGHT_DIR[2]
+    mat4LookAt(csm.lightViews[i], _center[0], _center[1], _center[2], _lightTarget[0], _lightTarget[1], _lightTarget[2], 0, 1, 0)
     mat4Ortho(csm.lightProjs[i], csm.ortho[i][0], csm.ortho[i][1], csm.ortho[i][3], csm.ortho[i][2], CSM_LIGHT_NEAR, CSM_LIGHT_FAR)
     mat4Multiply(csm.matrices[i], csm.lightProjs[i], csm.lightViews[i])
   }
@@ -726,7 +760,11 @@ function wire(renderer, canvas, seq) {
   const view = new Float32Array(16)
   const proj = new Float32Array(16)
   const vp = new Float32Array(16)
-
+  // Task 228g — the mesh record's props object is hoisted: vp's identity is
+  // stable (mat4Multiply writes into it), the props are read synchronously
+  // at record time — a fresh `{ mvp: vp }` per mesh record was a per-frame
+  // allocation with an identical byte outcome.
+  const meshProps = { mvp: vp }
   // THE MESH COMMAND — the WG struct order MUST match the key order below
   // Task 228c — the mesh binds the ARRAY once (t_s0); the VSM branch
   // additionally samples the blurred 2D moment chain (t_vsm). The t_vsm
@@ -902,7 +940,7 @@ function wire(renderer, canvas, seq) {
       taVec[0] = Math.min(0.9, frameIdx * 0.06)
       mat4Invert(invVP, vp)
       const even = frameIdx % 2 === 0
-      if (sceneDirty) record(meshCapture, { mvp: vp })
+      if (sceneDirty) record(meshCapture, meshProps)
       record(even ? resolveACmd : resolveBCmd)
       record(even ? composeA : composeB)
       prevVP.set(vp)
@@ -911,7 +949,7 @@ function wire(renderer, canvas, seq) {
       // Task 228e — the compose rides sceneDirty: an idle frame records
       // NOTHING and the facade's idle total skip presents nothing.
       if (sceneDirty) {
-        record(meshCapture, { mvp: vp })
+        record(meshCapture, meshProps)
         record(composeCmd)
       }
     }
