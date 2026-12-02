@@ -12610,7 +12610,8 @@ function createWebGL2Renderer(options) {
   const size = signal([initW, initH]);
   const aspect = derive(() => size.value[0] / size.value[1]);
   const time = signal(0);
-  const frameCtx = { time: 0, dt: 0, aspect: 1, size: [1, 1] };
+  const frameCtx = { time: 0, dt: 0, aspect: 1, size: [1, 1], resized: false };
+  let pendingPresentRefresh = false;
   const lives = [];
   const frameCallbacks = [];
   const startedAt = (options.now ?? defaultNow)();
@@ -12907,6 +12908,7 @@ function createWebGL2Renderer(options) {
     lastBufferW = canvas.width;
     lastBufferH = canvas.height;
     size.value = [cssWidth, cssHeight];
+    pendingPresentRefresh = true;
     gl.setViewport(bufferWidth, bufferHeight);
   }
   function syncCanvasState() {
@@ -12917,6 +12919,7 @@ function createWebGL2Renderer(options) {
       lastBufferW = w;
       lastBufferH = h;
       lastCssWidth = -1;
+      pendingPresentRefresh = true;
       gl.setViewport(w, h);
     }
     if ((++dprPollFrame & 63) === 0 && dprOpt === undefined && !isOffscreenCanvas(canvas) && canvas.clientWidth > 0) {
@@ -12956,6 +12959,7 @@ function createWebGL2Renderer(options) {
     drainGlErrors();
   }
   let frameErrorCount = 0;
+  let frameRecorded = false;
   function stepFrame() {
     epoch.frame(() => {
       options.transport?.sampleAll();
@@ -12966,8 +12970,14 @@ function createWebGL2Renderer(options) {
       writer.emit(OpCode.BeginPass, 0, 0, 0, 0);
       buildFrame(lives, writer);
       emitFrameCallbacks();
-      writer.emit(OpCode.EndPass, 0, 0, 0, 0);
-      executor.run(writerView(writer));
+      if (frameRecorded || lives.length > 0) {
+        writer.emit(OpCode.EndPass, 0, 0, 0, 0);
+        executor.run(writerView(writer));
+      } else {
+        writer.reset();
+      }
+      pendingPresentRefresh = false;
+      frameRecorded = false;
       uploads.drain();
     });
   }
@@ -13004,6 +13014,7 @@ function createWebGL2Renderer(options) {
     frameCtx.dt = (nowMs2 - lastNow) / 1000;
     frameCtx.aspect = aspect.peek();
     frameCtx.size = size.peek();
+    frameCtx.resized = pendingPresentRefresh;
     lastNow = nowMs2;
   }
   function emitFrameCallbacks() {
@@ -13013,6 +13024,7 @@ function createWebGL2Renderer(options) {
   function recordIntoWriter(command2, props = {}) {
     command2.record(props, frameCtx, writer);
     statsCollector?.addDrawCall();
+    frameRecorded = true;
   }
   function start() {
     if (running)
@@ -16730,7 +16742,8 @@ async function createWebGpuRenderer(options) {
   const size = signal([initW, initH]);
   const aspect = derive(() => size.value[0] / size.value[1]);
   const time = signal(0);
-  const frameCtx = { time: 0, dt: 0, aspect: 1, size: [1, 1] };
+  const frameCtx = { time: 0, dt: 0, aspect: 1, size: [1, 1], resized: false };
+  let pendingPresentRefresh = false;
   const callbacks = [];
   let callbacksVersion = 0;
   let snapshotVersion = -1;
@@ -16740,6 +16753,7 @@ async function createWebGpuRenderer(options) {
   let lastNow = startedAt;
   let running = false;
   let cancelScheduled = null;
+  let frameRecorded = false;
   let lastCssWidth = -1;
   let lastCssHeight = -1;
   let dprOpt = options.dpr;
@@ -16892,6 +16906,7 @@ async function createWebGpuRenderer(options) {
   function recordIntoWriter(command2, props = {}) {
     command2.record(props, frameCtx, writer);
     statsCollector.addDrawCall();
+    frameRecorded = true;
   }
   function setDpr(dpr) {
     if (!(dpr > 0) || !Number.isFinite(dpr))
@@ -16916,6 +16931,7 @@ async function createWebGpuRenderer(options) {
     if (canvas.height !== bufferHeight)
       canvas.height = bufferHeight;
     size.value = [cssWidth, cssHeight];
+    pendingPresentRefresh = true;
     gpu.resize(bufferWidth, bufferHeight);
   }
   function step(nowMs2) {
@@ -16938,8 +16954,14 @@ async function createWebGpuRenderer(options) {
         }
         for (const callback of callbacksSnapshot)
           callback(frameCtx, recordIntoWriter);
-        writer.emit(OpCode.EndPass, 0, 0, 0, 0);
-        executor.run(writerView(writer));
+        if (frameRecorded) {
+          writer.emit(OpCode.EndPass, 0, 0, 0, 0);
+          executor.run(writerView(writer));
+        } else {
+          writer.reset();
+        }
+        pendingPresentRefresh = false;
+        frameRecorded = false;
         uploads.drain();
         statsCollector.endFrame();
       });
@@ -16952,6 +16974,7 @@ async function createWebGpuRenderer(options) {
     frameCtx.dt = (nowMs2 - lastNow) / 1000;
     frameCtx.aspect = aspect.peek();
     frameCtx.size = size.peek();
+    frameCtx.resized = pendingPresentRefresh;
     lastNow = nowMs2;
   }
   function start() {

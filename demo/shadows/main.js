@@ -29,16 +29,16 @@
 //              (the shadow factor multiplies the light color BEFORE the
 //              irradiance, exactly three.js's directLight.color *= shadow);
 //   compose  — NoToneMapping: plain linear→sRGB, no ACES, no exposure.
-import { createWebGpuRenderer, createWebGL2Renderer } from '../../dist/rune.esm.js?v=234'
-import { createFrequencyArena, mat4LookAt, mat4Multiply, mat4Perspective } from '../../dist/rune-kit.esm.js?v=233'
-import { cube } from '../../dist/rune.esm.js?v=234'
+import { createWebGpuRenderer, createWebGL2Renderer } from '../../dist/rune.esm.js?v=236'
+import { createFrequencyArena, mat4LookAt, mat4Multiply, mat4Perspective } from '../../dist/rune-kit.esm.js?v=236'
+import { cube } from '../../dist/rune.esm.js?v=236'
 import {
   shadowDepthShadersGL, shadowDepthWGSL,
   meshShadersGL, meshShadersWG,
   blurShadersGL, blurWGSL,
   resolveShadersGL, resolveWGSL,
   composeFS_GLSL, composeWGSL,
-} from './shaders.js?v=233'
+} from './shaders.js?v=236'
 
 const MODE_NAMES = { webgl2: 'WebGL2', webgpu: 'WebGPU' }
 const PARAMS = new URLSearchParams(location.search)
@@ -791,6 +791,7 @@ function wire(renderer, canvas, seq) {
   const prevVP = new Float32Array(16)
   mat4Identity(prevVP)
   let frameIdx = 0
+  let statFrame = 0 // the every-frame diagnostics counter (TAA or not)
 
   const composeShader = isWG ? composeWGSL() : composeFS_GLSL()
   let resolveACmd = null, resolveBCmd = null, composeA = null, composeB = null, composeCmd = null
@@ -850,16 +851,22 @@ function wire(renderer, canvas, seq) {
   let shadowsDirty = true // the first frame rasterizes the maps
   // THE MESH RENDER IS PURE too (a static camera + a static scene + the
   // IGN/Vogel terms that depend only on gl_FragCoord → bit-identical
-  // output): an idle frame skips the mesh raster as well and the compose
-  // re-presents the persisted HDR image. The canvas pass itself runs every
-  // frame (the GL canvas loses its buffer after each composite — the
-  // compose must always redraw it).
+  // output): an idle frame skips the mesh raster as well. Task 228e — and
+  // the COMPOSE rides sceneDirty too: with nothing recorded the renderer
+  // performs the IDLE TOTAL SKIP (no clear, no present) and the canvas
+  // keeps its last composited image — the skipped compose would have been
+  // bit-identical (a pure function of the untouched HDR). A resize resets
+  // the canvas buffer — it arrives as ctx.resized and forces the redraw.
   let sceneDirty = true
   let lastEyeX = NaN
   let lastEyeY = NaN
   let lastEyeZ = NaN
   let lastAspect = NaN
   renderer.frame((ctx, record) => {
+    // Task 228e — a resize/DPR change resets the canvas buffer: force the
+    // redraw even when the camera did not move (a browser zoom that keeps
+    // the CSS layout does not change the aspect).
+    if (ctx.resized) sceneDirty = true
     const eye = orbitEye()
     camPosVec[0] = eye[0]; camPosVec[1] = eye[1]; camPosVec[2] = eye[2]
     mat4LookAt(view, eye[0], eye[1], eye[2], TARGET[0], TARGET[1], TARGET[2], 0, 1, 0)
@@ -891,14 +898,20 @@ function wire(renderer, canvas, seq) {
       prevVP.set(vp)
       frameIdx++
     } else {
-      if (sceneDirty) record(meshCapture, { mvp: vp })
-      record(composeCmd)
+      // Task 228e — the compose rides sceneDirty: an idle frame records
+      // NOTHING and the facade's idle total skip presents nothing.
+      if (sceneDirty) {
+        record(meshCapture, { mvp: vp })
+        record(composeCmd)
+      }
     }
     sceneDirty = false
     // Task 228c — THE RENDERER.INFO diagnostics (the three.js renderer.info
-    // parity): the skip's visibility — an idle frame records 1-2, a moving
-    // frame records the full pipeline (7 with CSM).
-    if ((frameIdx & 63) === 0) {
+    // parity): the skip's visibility — an idle frame records 0 (the total
+    // skip), a moving frame records the full pipeline (7 with CSM). The
+    // counter ticks EVERY frame (frameIdx only moves under TAA).
+    statFrame++
+    if ((statFrame & 63) === 1) {
       const st = renderer.info
       shell.log.info(`info: frame ${st.frameCount}, records ${st.drawCalls}, cpu ${st.cpuMs.toFixed(1)}ms, gpu ${st.gpuMs === null ? 'n/a' : st.gpuMs.toFixed(1) + 'ms'}`)
     }

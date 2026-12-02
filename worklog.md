@@ -3082,3 +3082,56 @@ restored → PASS.
 verify-228d.mjs (the WG boot/render smoke, the log-panel DOM read): all
 four techs boot on the container's SwiftShader WebGPU, frames tick, zero
 GPU/storm entries. 2260/2260 tests (4 new); tsc 0. Cache bust v=235.
+
+## Task 228e — THE IDLE TOTAL SKIP (the render-on-demand present)
+
+The 228b pass stopped at "the compose re-presents the persisted HDR": an
+idle frame still ran ONE fullscreen pass (the compose into the canvas) —
+and the scene is FULLY static (the three.js example has no sun arc, no
+spinners: only the camera + a fixed light), so the compose re-presented
+the SAME pixels every frame. On SwiftShader that pass was the whole idle
+budget (bench mean 40.3ms, median 33.4). THE SKIP: a frame whose
+callbacks record NOTHING is presented by NOTHING — the facade drops the
+tape (writer.reset(), no BeginPass, no EndPass, no executor.run/submit)
+and the canvas keeps its last composited image (the render-on-demand
+contract; the skipped present would have been bit-identical — the
+compose is a pure function of the untouched HDR). The kit-level shape
+was mandatory: the demo-side skip alone would blank the canvas (the
+facade's BeginPass clears it every frame).
+
+THE FACADES (one law each, packages/gl/src/webgl2Renderer.ts +
+webgpuRenderer.ts): `frameRecorded` is set by recordIntoWriter (the
+callbacks' only recording path); stepFrame/step run the executor ONLY
+when frameRecorded — otherwise the tape is reset and nothing is
+submitted. GL keeps the present-always behavior for apps with live
+commands (`lives.length > 0` — their per-frame emissions ride the tape
+and must not be dropped). And THE RESIZE HOLE: a DPR/zoom change that
+keeps the CSS layout does not move the aspect — the demo would skip
+forever over a re-created buffer. FrameContext/GpuFrameContext gain
+`resized` (set by resize() and the GL canvas-state heal; true on exactly
+the frame whose callbacks run after the change; cleared after the
+callbacks ran — service() must not swallow it). ctx.resized arrives to
+the demo → sceneDirty → the full redraw.
+
+THE DEMO: the compose rides sceneDirty (idle records NOTHING); the
+info-log counter was fixed (frameIdx never moved without TAA — the
+non-TAA path logged EVERY frame; statFrame ticks per frame, logs every
+64th: the skip's visibility is "records 0"). TAA keeps recording every
+frame (the ping-pong) — the skip does not engage there.
+
+THE GATES: 5 new pins (packages/gl/tests/idleSkip.test.ts, the recording
+facades + a manual rAF through the REAL step()/stepFrame): the recorded
+frame presents / the idle frames add ZERO canvas calls (not even a state
+switch) on BOTH backends; ctx.resized [boot:true, false, false,
+post-resize:true, false] on both; an idle frame still delivers ctx.
+2265/2265 tests, tsc 0. THE PIXEL LAW: the pre (feddd3d dist) / post
+screenshots differ in 0 pixels maxdelta 0 on all four techs
+(scripts/diff-228e.py; the first pre run caught a boot-race black CSM
+shot — re-run clean before the verdict). THE BENCH: SwiftShader idle
+mean 40.3ms → 16.6ms — the rAF's vsync floor (the per-frame work is now
+sub-millisecond CPU; the display paces, nothing rasterizes). THE DRAG
+TEST: initial→after-drag 365376 px (the full pipeline rides the camera),
+idle stability 0 px, 0 page errors. verify-228d (the WG boot smoke): all
+four techs boot, frames tick, 0 GPU errors, 0 storm pauses. THE WGSL
+AUDIT: OK ×4. Cache bust v=236 (index.html + every dist/shaders import
+in main.js).

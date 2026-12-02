@@ -40,6 +40,11 @@ export interface GpuFrameContext {
   dt: number
   aspect: number
   size: readonly [number, number]
+  /** Task 228e — the canvas backing store changed since the last PRESENT
+   *  (a resize/DPR re-derive: the composited image does not survive the
+   *  buffer re-creation). True on exactly the frame whose callbacks run
+   *  after the change; an app that skips idle presents must redraw it. */
+  resized: boolean
 }
 
 /** Records a WG command of the current frame (into the tape, as in WebGL2). */
@@ -230,7 +235,10 @@ export async function createWebGpuRenderer(options: WebGpuRendererOptions): Prom
   const size = signal<readonly [number, number]>([initW, initH])
   const aspect = derive(() => size.value[0] / size.value[1])
   const time = signal(0)
-  const frameCtx: GpuFrameContext = { time: 0, dt: 0, aspect: 1, size: [1, 1] }
+  const frameCtx: GpuFrameContext = { time: 0, dt: 0, aspect: 1, size: [1, 1], resized: false }
+  // Task 228e — set by resize(), read by the frame callbacks as ctx.resized,
+  // cleared after the frame's callbacks ran.
+  let pendingPresentRefresh = false
   const callbacks: GpuFrameCallback[] = []
   // Task 145: the version-guarded callbacks snapshot — step() used to
   // allocate a fresh [...callbacks] EVERY frame (the mutation-during-
@@ -249,6 +257,11 @@ export async function createWebGpuRenderer(options: WebGpuRendererOptions): Prom
   let lastNow = startedAt
   let running = false
   let cancelScheduled: (() => void) | null = null
+  /** Task 228e — did the frame callbacks record ANY command? A frame that
+   *  recorded nothing is presented by NOTHING: the executor does not run,
+   *  the canvas keeps its last composited image (the render-on-demand
+   *  contract — the skipped present would have been bit-identical). */
+  let frameRecorded = false
   let lastCssWidth = -1
   let lastCssHeight = -1
   // Task 129 parity: the live-DPR guard (a browser zoom change moves
@@ -466,6 +479,7 @@ export async function createWebGpuRenderer(options: WebGpuRendererOptions): Prom
   function recordIntoWriter(command: WgpuCommand, props: unknown = {}): void {
     command.record(props, frameCtx, writer)
     statsCollector.addDrawCall()
+    frameRecorded = true // Task 228e: the frame has work — the present is due
   }
 
   /** Task 216 — THE ADAPTIVE RENDER-SCALE HOOK: overrides the boot dpr
@@ -494,6 +508,7 @@ export async function createWebGpuRenderer(options: WebGpuRendererOptions): Prom
     if (canvas.width !== bufferWidth) canvas.width = bufferWidth
     if (canvas.height !== bufferHeight) canvas.height = bufferHeight
     size.value = [cssWidth, cssHeight]
+    pendingPresentRefresh = true // Task 228e: the buffer was reset — the app must redraw
     gpu.resize(bufferWidth, bufferHeight)
   }
 
@@ -516,8 +531,16 @@ export async function createWebGpuRenderer(options: WebGpuRendererOptions): Prom
           snapshotVersion = callbacksVersion
         }
         for (const callback of callbacksSnapshot) callback(frameCtx, recordIntoWriter)
-        writer.emit(OpCode.EndPass, 0, 0, 0, 0)
-        executor.run(writerView(writer)) // tapes: the same path as WebGL2
+        if (frameRecorded) {
+          writer.emit(OpCode.EndPass, 0, 0, 0, 0)
+          executor.run(writerView(writer)) // tapes: the same path as WebGL2
+        } else {
+          // Task 228e — the idle total skip: the tape stays empty, no clear,
+          // no present — the compositor persists the last presented frame.
+          writer.reset()
+        }
+        pendingPresentRefresh = false // ctx.resized was visible to this frame's callbacks
+        frameRecorded = false
         uploads.drain() // idle slot: streaming after the frame
         statsCollector.endFrame()
       })
@@ -535,6 +558,7 @@ export async function createWebGpuRenderer(options: WebGpuRendererOptions): Prom
     frameCtx.dt = (nowMs - lastNow) / 1000
     frameCtx.aspect = aspect.peek()
     frameCtx.size = size.peek()
+    frameCtx.resized = pendingPresentRefresh // Task 228e: cleared after the callbacks ran
     lastNow = nowMs
   }
 

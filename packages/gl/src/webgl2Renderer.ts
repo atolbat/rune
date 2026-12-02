@@ -50,6 +50,12 @@ export interface FrameContext {
   dt: number
   aspect: number
   size: readonly [number, number]
+  /** Task 228e — the canvas backing store changed since the last PRESENT
+   *  (a resize/DPR re-derive: every canvas.width write resets the buffer,
+   *  the composited image does not survive it). True on exactly the frame
+   *  whose callbacks run after the change; an app that skips idle presents
+   *  (the render-on-demand contract below) must redraw this frame. */
+  resized: boolean
 }
 
 /** A record of a command in the current frame (for renderer.frame callbacks). */
@@ -422,7 +428,11 @@ export function createWebGL2Renderer(options: WebGL2RendererOptions): WebGL2Rend
   const size = signal<readonly [number, number]>([initW, initH])
   const aspect = derive(() => size.value[0] / size.value[1])
   const time = signal(0)
-  const frameCtx: FrameContext = { time: 0, dt: 0, aspect: 1, size: [1, 1] }
+  const frameCtx: FrameContext = { time: 0, dt: 0, aspect: 1, size: [1, 1], resized: false }
+  // Task 228e — set by resize()/the canvas-state heal, read by the frame
+  // callbacks as ctx.resized, cleared after the frame's callbacks ran
+  // (service() must NOT swallow it: the next real frame still redraws).
+  let pendingPresentRefresh = false
   const lives: LiveCommand[] = []
   const frameCallbacks: Array<(ctx: FrameContext, record: Recorder) => void> = []
   const startedAt = (options.now ?? defaultNow)()
@@ -882,6 +892,7 @@ export function createWebGL2Renderer(options: WebGL2RendererOptions): WebGL2Rend
     lastBufferW = canvas.width
     lastBufferH = canvas.height
     size.value = [cssWidth, cssHeight]
+    pendingPresentRefresh = true // Task 228e: the buffer was reset — the app must redraw
     gl.setViewport(bufferWidth, bufferHeight)
   }
 
@@ -903,6 +914,7 @@ export function createWebGL2Renderer(options: WebGL2RendererOptions): WebGL2Rend
       lastBufferW = w
       lastBufferH = h
       lastCssWidth = -1 // force the next resize() to re-derive from CSS
+      pendingPresentRefresh = true // Task 228e: the buffer moved — the app must redraw
       gl.setViewport(w, h)
     }
     // A DPR change WITHOUT a CSS-size change (a browser zoom that keeps the
@@ -959,6 +971,15 @@ export function createWebGL2Renderer(options: WebGL2RendererOptions): WebGL2Rend
   /** Consecutive frame-exception count (a clean frame resets it). */
   let frameErrorCount = 0
 
+  /** Task 228e — did the frame callbacks record ANY command? A frame that
+   *  recorded nothing is presented by NOTHING: the executor does not run,
+   *  the canvas keeps its last composited image (the render-on-demand
+   *  contract — the skipped present would have been bit-identical: the
+   *  compose is a pure function of the untouched HDR). Apps with live
+   *  commands keep the present-always behavior (their per-frame emissions
+   *  ride the tape and must not be dropped). */
+  let frameRecorded = false
+
   /** The frame body — extracted so step() can guard it (see the catch). */
   function stepFrame(): void {
     epoch.frame(() => {
@@ -974,8 +995,16 @@ export function createWebGL2Renderer(options: WebGL2RendererOptions): WebGL2Rend
       writer.emit(OpCode.BeginPass, 0, 0, 0, 0)
       buildFrame(lives, writer)
       emitFrameCallbacks()
-      writer.emit(OpCode.EndPass, 0, 0, 0, 0)
-      executor.run(writerView(writer))
+      if (frameRecorded || lives.length > 0) {
+        writer.emit(OpCode.EndPass, 0, 0, 0, 0)
+        executor.run(writerView(writer))
+      } else {
+        // Task 228e — the idle total skip: the tape stays empty, no clear,
+        // no present — the compositor persists the last presented frame.
+        writer.reset()
+      }
+      pendingPresentRefresh = false // ctx.resized was visible to this frame's callbacks
+      frameRecorded = false
       uploads.drain() // idle slot: streaming runs after the frame
     })
   }
@@ -1039,6 +1068,7 @@ export function createWebGL2Renderer(options: WebGL2RendererOptions): WebGL2Rend
     frameCtx.dt = (nowMs - lastNow) / 1000
     frameCtx.aspect = aspect.peek()
     frameCtx.size = size.peek()
+    frameCtx.resized = pendingPresentRefresh // Task 228e: cleared after the callbacks ran
     lastNow = nowMs
   }
 
@@ -1049,6 +1079,7 @@ export function createWebGL2Renderer(options: WebGL2RendererOptions): WebGL2Rend
   function recordIntoWriter(command: CompiledCommand, props: unknown = {}): void {
     command.record(props, frameCtx, writer)
     statsCollector?.addDrawCall()
+    frameRecorded = true // Task 228e: the frame has work — the present is due
   }
 
   function start(): void {
