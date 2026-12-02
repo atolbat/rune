@@ -29,16 +29,16 @@
 //              (the shadow factor multiplies the light color BEFORE the
 //              irradiance, exactly three.js's directLight.color *= shadow);
 //   compose  — NoToneMapping: plain linear→sRGB, no ACES, no exposure.
-import { createWebGpuRenderer, createWebGL2Renderer } from '../../dist/rune.esm.js?v=236'
-import { createFrequencyArena, mat4LookAt, mat4Multiply, mat4Perspective } from '../../dist/rune-kit.esm.js?v=236'
-import { cube } from '../../dist/rune.esm.js?v=236'
+import { createWebGpuRenderer, createWebGL2Renderer } from '../../dist/rune.esm.js?v=237'
+import { createFrequencyArena, mat4LookAt, mat4Multiply, mat4Perspective } from '../../dist/rune-kit.esm.js?v=237'
+import { cube } from '../../dist/rune.esm.js?v=237'
 import {
   shadowDepthShadersGL, shadowDepthWGSL,
   meshShadersGL, meshShadersWG,
   blurShadersGL, blurWGSL,
   resolveShadersGL, resolveWGSL,
   composeFS_GLSL, composeWGSL,
-} from './shaders.js?v=236'
+} from './shaders.js?v=237'
 
 const MODE_NAMES = { webgl2: 'WebGL2', webgpu: 'WebGPU' }
 const PARAMS = new URLSearchParams(location.search)
@@ -878,8 +878,18 @@ function wire(renderer, canvas, seq) {
     const cameraMoved = eye[0] !== lastEyeX || eye[1] !== lastEyeY || eye[2] !== lastEyeZ || ctx.aspect !== lastAspect
     if (cameraMoved) {
       lastEyeX = eye[0]; lastEyeY = eye[1]; lastEyeZ = eye[2]; lastAspect = ctx.aspect
-      if (wireTech === 'csm') csmUpdate(csm, view)
-      shadowsDirty = true
+      // Task 228f — THE PLAIN MAPS DO NOT RIDE THE CAMERA. Only the CSM fit
+      // is a function of the camera state (csmUpdate) — the plain techs'
+      // maps are a pure function of the LIGHT and the SCENE, both static,
+      // so a camera-only change re-rasters them BIT-IDENTICAL (the 228b
+      // autoUpdate law, extended from idle frames to the drag): the shadow
+      // chain (map + the VSM blur pair) records only when its feeding state
+      // changes — here, never after the boot raster. The mesh keeps reading
+      // the persisted maps: zero quality change.
+      if (wireTech === 'csm') {
+        csmUpdate(csm, view)
+        shadowsDirty = true
+      }
       sceneDirty = true
     }
     if (shadowsDirty) {
@@ -916,6 +926,10 @@ function wire(renderer, canvas, seq) {
       shell.log.info(`info: frame ${st.frameCount}, records ${st.drawCalls}, cpu ${st.cpuMs.toFixed(1)}ms, gpu ${st.gpuMs === null ? 'n/a' : st.gpuMs.toFixed(1) + 'ms'}`)
     }
   })
+  // Task 228f — the live stats hook (the same class as __runeDevice: the
+  // verification harness reads the per-frame cpu/gpu/draw counters directly).
+  // info is a GETTER (a fresh snapshot per call) — expose the call, not a copy.
+  window.__runeInfo = () => renderer.info
 
   const handle = renderer.start()
   attachPointer(canvas)

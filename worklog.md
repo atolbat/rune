@@ -3135,3 +3135,51 @@ idle stability 0 px, 0 page errors. verify-228d (the WG boot smoke): all
 four techs boot, frames tick, 0 GPU errors, 0 storm pauses. THE WGSL
 AUDIT: OK ×4. Cache bust v=236 (index.html + every dist/shaders import
 in main.js).
+
+## Task 228f — THE DEEP PASS: the drag-time waste + the array-sampler poison
+
+THE PROFILE (scripts/profile-228f.mjs — boots per tech, samples the live
+info per frame through idle → drag (a pointermove per rAF) → after; the
+new window.__runeInfo() hook — info is a GETTER, a fresh snapshot per
+call, so the hook exposes the CALL): the active frame's CPU is tiny
+(0.2-0.6ms; the 228e idle at 0.02-0.04ms) — the cost is the raster. And
+the draw counts exposed the waste: a DRAG frame on the plain techs
+recorded 3 draws (basic/pcf) / 5 (vsm) — the shadow chain RE-RASTERED on
+every camera-move frame.
+
+FIX 1 — THE PLAIN MAPS DO NOT RIDE THE CAMERA (demo/shadows/main.js):
+only the CSM fit is a function of the camera state (csmUpdate); the
+plain techs' maps are a pure function of the LIGHT and the SCENE, both
+static — a camera-only change re-rastered them BIT-IDENTICAL. The 228b
+autoUpdate law (shadows re-render only when the feeding state changes)
+extended from idle frames to the drag: the shadow chain (map + the VSM
+blur pair) records never again after the boot raster. THE A/B (drag
+frame wall-time, SwiftShader): vsm 283 → 98.9ms (2.9×), basic 113 →
+97.7, pcf 175.4 → 161.3, csm 199.4 → 200 (unchanged — the fit genuinely
+rides the camera, the maps are camera-dependent there). THE DRAWS: plain
+3 → 2, vsm 5 → 2, csm 6 (unchanged). The mesh keeps reading the
+persisted maps — the drag gate is pixel-identical to the pre-fix run
+(365376 px on drag, idle stability 0, the same dark fractions, 0 page
+errors).
+
+FIX 2 — THE ARRAY-SAMPLER POISON (packages/webgl2/src/command.ts:159):
+228c taught the reflector and bindSamplers the sampler2DArray kind, but
+the compile's `fields` filter still excluded only 'sampler2D' — the
+array sampler (t_s0/t_vsm on EVERY tech since the array move) stayed in
+the uniform fields with size 1; the executor's setByType fell into the
+float branch and the program's first upload fired glUniform1f on a
+SAMPLER — GL_INVALID_OPERATION ×2 at boot, every tech, GL only (found
+by instrumenting setUniform1f: "DBG-1f t_s0 program=2 err=0x502"). The
+instrumentation reverted; the driver warnings are gone (the dbg probe:
+0 "Uniform size" lines). Samplers ride the samplers list + setUniform1i
+— BOTH kinds excluded from the fields now.
+
+THE PINS (packages/webgl2/tests/task228f.test.ts): the array sampler
+rides the samplers list, NOT the fields (unit 0, textureId carried); the
+plain sampler2D exclusion does not regress; an unbound array sampler
+declares neither field nor unit. TEETH VERIFIED: the fix stashed → the
+two array pins FAIL, restored → PASS. 2268/2268 tests (3 new), tsc 0.
+THE PIXEL LAW: the post shots differ from the 228e state in 0 pixels
+maxdelta 0 on all four techs. verify-228d (the WG smoke): all four
+techs boot, 0 GPU errors, 0 storm pauses. THE WGSL AUDIT: OK ×4. Cache
+bust v=237.

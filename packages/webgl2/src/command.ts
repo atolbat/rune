@@ -156,7 +156,15 @@ interface CompiledState {
 
 export function compileDrawSpec(spec: DrawSpec, ctx: GLCompileContext): CompiledCommand {
   const reflection = reflectCached(spec, ctx)
-  const fields = reflection.uniforms.filter(u => u.type !== 'sampler2D').map(toField)
+  // Task 228f — the sampler2DArray twin rides the exclusion: 228c taught the
+  // reflector (and bindSamplers) the array sampler, but THIS filter still
+  // excluded only 'sampler2D' — an array sampler stayed in `fields` with
+  // size 1, the executor's setByType fell into the float branch, and every
+  // array-sampling program's first upload fired glUniform1f on a sampler
+  // (GL_INVALID_OPERATION ×2 at boot on every tech — the uniforms that
+  // never upload correctly again, plus the drained-error noise). Samplers
+  // ride the samplers list + setUniform1i — both kinds excluded here.
+  const fields = reflection.uniforms.filter(u => u.type !== 'sampler2D' && u.type !== 'sampler2DArray').map(toField)
   const samplers = bindSamplers(reflection, spec)
   const state = readState(spec)
   const attributes = reflection.attributes.map(attr => ({

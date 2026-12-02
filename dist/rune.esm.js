@@ -8001,7 +8001,7 @@ function createCompileContext(arena, mode = "codegen", drawRing = 1) {
 }
 function compileDrawSpec(spec, ctx) {
   const reflection = reflectCached(spec, ctx);
-  const fields = reflection.uniforms.filter((u) => u.type !== "sampler2D").map(toField);
+  const fields = reflection.uniforms.filter((u) => u.type !== "sampler2D" && u.type !== "sampler2DArray").map(toField);
   const samplers = bindSamplers(reflection, spec);
   const state = readState(spec);
   const attributes = reflection.attributes.map((attr) => ({
