@@ -14763,6 +14763,7 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
   let pass = null;
   let currentPipeline = null;
   let currentPipelineId = -1;
+  let passGen = 0;
   let currentTarget = 0;
   let passHasDepth = true;
   let passSamples = 1;
@@ -15142,6 +15143,16 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
     setPipelineVariant(record, "float");
   }
   function setPipelineVariant(record, variant) {
+    if (record.lastVariantGen === passGen && record.lastVariantCode === variant) {
+      const cached = record.lastVariantPipeline;
+      if (cached !== undefined) {
+        if (cached === currentPipeline)
+          return;
+        currentPipeline = cached;
+        pass?.setPipeline(cached);
+        return;
+      }
+    }
     const targetFormat = currentTargetFormat ?? format;
     const targetFormats = [targetFormat, ...currentTargetExtraFormats];
     const depthFormat2 = currentDepthFormat ?? "depth24plus";
@@ -15151,6 +15162,9 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
       pipeline = buildPipeline(record, variant, passHasDepth, targetFormats, passSamples, depthFormat2);
       record.variants.set(key, pipeline);
     }
+    record.lastVariantGen = passGen;
+    record.lastVariantCode = variant;
+    record.lastVariantPipeline = pipeline;
     if (pipeline === currentPipeline)
       return;
     currentPipeline = pipeline;
@@ -15164,13 +15178,17 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
     if (pass !== null)
       boundGroup0Offset = dynamicOffset;
   }
+  let lastVertexData;
+  let lastVertexBuffer;
   function bindVertexBuffer(slot, data, _size) {
-    let buffer = vertexBuffers.get(data);
+    let buffer = data === lastVertexData ? lastVertexBuffer : vertexBuffers.get(data);
     if (buffer === undefined) {
       buffer = device.createBuffer({ size: data.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
       guardedWriteVertex(buffer, data, data.byteLength);
       vertexBuffers.set(data, buffer);
     }
+    lastVertexData = data;
+    lastVertexBuffer = buffer;
     if (pass === null)
       return;
     if (vertexBindMemo[slot] === buffer)
@@ -15179,7 +15197,7 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
     vertexBindMemo[slot] = buffer;
   }
   function syncVertexBuffer(data, byteLength, byteOffset = 0) {
-    let buffer = vertexBuffers.get(data);
+    let buffer = data === lastVertexData ? lastVertexBuffer : vertexBuffers.get(data);
     if (buffer === undefined) {
       buffer = device.createBuffer({ size: data.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
       vertexBuffers.set(data, buffer);
@@ -15474,6 +15492,7 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
   function bindTarget(targetId, clear) {
     if (targetId === currentTarget && pass !== null && !clear)
       return;
+    passGen++;
     closeComputePass();
     vertexBindMemo.length = 0;
     boundGroup0Offset = -1;
@@ -15987,6 +16006,8 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
       buf.destroy();
     }
     vertexBuffers.clear();
+    lastVertexData = undefined;
+    lastVertexBuffer = undefined;
     for (const buf of indexBuffers.values()) {
       buf.destroy();
     }

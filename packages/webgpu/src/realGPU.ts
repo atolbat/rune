@@ -277,6 +277,9 @@ export async function createRealGPU(
   let pass: GPURenderPassEncoder | null = null
   let currentPipeline: GPURenderPipeline | null = null
   let currentPipelineId = -1
+  // Task 228n — the pass-state generation (see setPipelineVariant): bumped
+  // at every bindTarget (the pass's axes change exactly there).
+  let passGen = 0
   let currentTarget = 0
   // Task 172 — THE DEPTH-LESS PASS AXIS: a pipeline that declares a
   // depthStencil format is INVALID in a render pass without that depth
@@ -1074,11 +1077,29 @@ export async function createRealGPU(
    *  r32float z-prepass tile, the bgra8 canvas, an HDR surface). The lazy
    *  cache is a small string-keyed Map (see ensurePipeline). */
   function setPipelineVariant(
-    record: { wgsl: string; attrs: readonly GpuAttrSlot[]; hasTextures: boolean; hasStorage: boolean; textureBindings: readonly number[]; textureArrayBindings?: readonly number[]; textureCount: number; desc: GpuPipelineDesc; variants: Map<string, GPURenderPipeline> },
+    record: { wgsl: string; attrs: readonly GpuAttrSlot[]; hasTextures: boolean; hasStorage: boolean; textureBindings: readonly number[]; textureArrayBindings?: readonly number[]; textureCount: number; desc: GpuPipelineDesc; variants: Map<string, GPURenderPipeline>; lastVariantGen?: number; lastVariantCode?: string; lastVariantPipeline?: GPURenderPipeline },
     variant: TextureSampleVariant,
   ): void {
     // Task 196: the pass's own color format; unknown (null) only before
     // the first bindTarget — the canvas format is the safe default.
+    // Task 228n — the pass-state memo FIRST: the pass's axes (depth
+    // presence, target formats, sample count, depth format) change only at
+    // bindTarget — a per-bindTarget generation counter plus this record's
+    // last (generation, variant) pair answers the steady state (the load
+    // path's same-pipeline draw runs — every member of a Task-174 run,
+    // every frame repeat) with two compares instead of the 5-axis key
+    // string (a join + two concats) + a Map hash. The legacy key path
+    // below is byte-identical — the memo only SKIPS work (the Task-169/174
+    // rule), never changes a call.
+    if (record.lastVariantGen === passGen && record.lastVariantCode === variant) {
+      const cached = record.lastVariantPipeline
+      if (cached !== undefined) {
+        if (cached === currentPipeline) return
+        currentPipeline = cached
+        pass?.setPipeline(cached)
+        return
+      }
+    }
     const targetFormat = currentTargetFormat ?? format
     // Task 227 — MRT: the pass's FULL color-format list (attachment 0 +
     // the extra attachments) — the pipeline's targets array must carry a
@@ -1097,6 +1118,9 @@ export async function createRealGPU(
       pipeline = buildPipeline(record, variant, passHasDepth, targetFormats, passSamples, depthFormat)
       record.variants.set(key, pipeline)
     }
+    record.lastVariantGen = passGen
+    record.lastVariantCode = variant
+    record.lastVariantPipeline = pipeline
     if (pipeline === currentPipeline) return
     currentPipeline = pipeline
     pass?.setPipeline(pipeline)
@@ -1121,13 +1145,21 @@ export async function createRealGPU(
     if (pass !== null) boundGroup0Offset = dynamicOffset
   }
 
+  // Task 228n — the vertex last-pair cache: the load steady state (a
+  // command's Task-174 runs, the same meshes frame over frame) paid a Map
+  // hash per bindVertexBuffer call; one (data, buffer) reference pair
+  // answers it with a compare. Invalidated with the map (dispose).
+  let lastVertexData: Float32Array | Int16Array | Int8Array | undefined
+  let lastVertexBuffer: GPUBuffer | undefined
   function bindVertexBuffer(slot: number, data: Float32Array | Int16Array | Int8Array, _size: number): void {
-    let buffer = vertexBuffers.get(data)
+    let buffer = data === lastVertexData ? lastVertexBuffer : vertexBuffers.get(data)
     if (buffer === undefined) {
       buffer = device.createBuffer({ size: data.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST })
       guardedWriteVertex(buffer, data, data.byteLength)
       vertexBuffers.set(data, buffer)
     }
+    lastVertexData = data
+    lastVertexBuffer = buffer
     // Task 164 — the vertex-bind memo (see its declaration): an identical
     // re-bind inside the same render pass is skipped; a fresh pass resets
     // the memo (bindTarget), so the first bind of every pass is real.
@@ -1149,7 +1181,7 @@ export async function createRealGPU(
    *  shipped the window. Append-only contract: the offset is the synced
    *  mark, the length is the append — the same clamps and guards apply. */
   function syncVertexBuffer(data: Float32Array, byteLength: number, byteOffset = 0): void {
-    let buffer = vertexBuffers.get(data)
+    let buffer = data === lastVertexData ? lastVertexBuffer : vertexBuffers.get(data)
     if (buffer === undefined) {
       buffer = device.createBuffer({ size: data.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST })
       vertexBuffers.set(data, buffer)
@@ -1583,6 +1615,7 @@ export async function createRealGPU(
 
   function bindTarget(targetId: number, clear: boolean): void {
     if (targetId === currentTarget && pass !== null && !clear) return
+    passGen++ // Task 228n — the pass axes change at every pass boundary
     // Task 164 — a render pass opening is a structural boundary: the merged
     // compute pass must END before beginRenderPass (one pass per encoder at
     // a time), and the vertex-bind memo dies with the pass boundary (a
@@ -2319,6 +2352,8 @@ export async function createRealGPU(
       buf.destroy()
     }
     vertexBuffers.clear()
+    lastVertexData = undefined
+    lastVertexBuffer = undefined
     // Task 180 — the index tier's cache dies with the same stroke.
     for (const buf of indexBuffers.values()) {
       buf.destroy()
@@ -2822,6 +2857,13 @@ interface PipelineRecord {
    *  then four — the format axis of Task 196 made the honest shape a small
    *  Map; the set is bounded by the target formats actually drawn into). */
   variants: Map<string, GPURenderPipeline>
+  /** Task 228n — the pass-state memo's cache (see setPipelineVariant): the
+   *  last (pass generation, variant code) pair this record answered with —
+   *  the steady state pays two compares instead of the key string build
+   *  (a join + two concats) + a Map hash per drawCommand. */
+  lastVariantGen?: number
+  lastVariantCode?: string
+  lastVariantPipeline?: GPURenderPipeline
 }
 
 /** Task 145: texture registry record (the dense textureRecords array). */

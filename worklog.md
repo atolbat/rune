@@ -3564,3 +3564,51 @@ verify-228d PASS; WGDRAG PASS (the new twins run the headless WG path);
 the profiler at the pins. One renderer option added: sliceArenaBytes
 (the WG twin of the GL arenaFloats — the bench raises the hardcoded
 64KB slice arena; the default is unchanged). v=245.
+
+## Task 228n — ROUND FIVE: the real-facade execute path (the WG load bench's missing half)
+
+THE TASK: «webgpu имеет большие возможности для оптимизации — ещё сильнее».
+
+THE MAP — a NEW probe first: scripts/wgprofile-228n.mjs (playwright + a
+prototype-level WebGPU counter installed before any app script) profiled
+the REAL WG demo per frame. Findings: the idle path is ALREADY CLEAN
+(the T228e skip works on WG — steady idle frames issue zero passes, zero
+draws, zero writeBuffers); the drag path ships the merged uniform window
+(544 B/frame); the CSM cascades already render into a texture ARRAY; the
+bind/pipeline/texture paths were memoized by the earlier tasks; a heavy
+frame turned out to be the BOOT frame (three 39 KB vertex meshes' first
+uploads — a false alarm chased by stack). The only unmeasured territory
+left: realGPU's per-draw JS UNDER LOAD — the 228m bench stopped at the
+facade boundary (the counting GPU never ran realGPU's code).
+
+THE BENCH — scripts/kit-load-wgreal-228n.mjs + scripts/mock-wg-228n.mjs:
+a minimal WebGPU API mock for Bun (adapter/device/queue/encoder/pass with
+faithful shapes and per-frame call counting) so the REAL createRealGPU
+factory runs at load (navigator.gpu shimmed, the usage constants
+defined, the software-adapter device-loss gate honored). PRE numbers:
+execute 0.322 ms at K=512 — 6.6× the counting-facade bench's 0.049 —
+realGPU's JS cost ~0.53 µs per draw, 2.6× the GL leg's execute.
+
+THE FIXES — two per-draw costs killed:
+• THE PASS-STATE PIPELINE MEMO (setPipelineVariant): the 5-axis variant
+  key (`float|1|bgra8unorm|1|depth24plus`) was a string build (a join +
+  two concats) + a Map hash PER drawCommand — even the memoized steady
+  state. The pass's axes change only at bindTarget → a pass-generation
+  counter + the record's last (generation, variant) pair answer the
+  steady state with two int compares; the legacy key path stays
+  byte-identical below the memo.
+• THE VERTEX LAST-PAIR CACHE (bindVertexBuffer/syncVertexBuffer): a Map
+  hash per bind for the same mesh repeats → one (data, buffer) reference
+  pair (invalidated with the map at dispose).
+
+THE NUMBERS (the interleaved A/B/A/B, both passes agree, K=512):
+execute 0.294/0.302 → 0.101/0.107 ms (−66%), frame 0.500/0.514 →
+0.303/0.312 (−40%), per-command 1.0 → 0.6 µs. The call stream is
+UNTOUCHED (the facade call counts identical pre/post — the memos only
+skip work). K=256: execute −69%, frame −44%. Combined with 228m the WG
+load path now reads: record 0.200 + execute 0.103 = 0.303 ms at K=512 —
+BELOW the GL leg's 0.552 at the same load.
+
+THE GATES: tsc 0; the full battery 2275 tests 0 fail; the pixel gates 0
+px on all four techs vs the 228i baseline; the drag gate EXACT pins
+(366278/117858/0); verify-228d PASS; WGDRAG PASS. v=246.
