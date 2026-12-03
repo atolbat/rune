@@ -66,6 +66,13 @@ export interface UniformSlot {
   readonly size: number
   /** Dirty since the last upload. */
   dirty: boolean
+  /** Task 228k — already listed in the dirty list (the list holds the
+   *  since-clearDirty SET of dirty slots, not the false→true transition
+   *  history: without the flag every re-dirty of an uploaded slot pushed a
+   *  duplicate — under high load the list grew a record per changed field
+   *  per frame, forever: memory + GC scan pressure with no runtime reader
+   *  of the duplicates). */
+  listed?: boolean
 }
 
 export interface UniformArena {
@@ -79,6 +86,12 @@ export interface UniformArena {
   /** Write with comparison; true = the value changed (float-API).
    *  A scalar (float-uniform) is written into the slot's first element. */
   write(slot: UniformSlot, values: ArrayLike<number> | number): boolean
+  /** Task 228k — the MONOMORPHIC f32 write: the write() dispatch ran the
+   *  typeof + instanceof fork per call per field per record (17 calls per
+   *  command per frame — a megamorphic-ish site V8 can't inline). The fork
+   *  moves to the record loop (one instanceof per field); this entry point
+   *  is the exact f32 fast path, byte-identical to write()'s f32 branch. */
+  writeF32(slot: UniformSlot, values: Float32Array): boolean
   /** Write a single float at a byte offset with comparison (byte-API). */
   writeFloat(slot: number | UniformSlotBytes, value: number): void
   /** Read a float at a byte offset (byte-API). */
@@ -135,6 +148,11 @@ export function createUniformArena(floats: number = 1 << 16): UniformArena {
   function markDirty(slot: UniformSlot): void {
     if (slot.dirty) return
     slot.dirty = true
+    // Task 228k — the listed dedup: a slot already in the list re-dirties
+    // without a second push (see the UniformSlot.listed note). The set is
+    // unchanged; the duplicates are gone.
+    if (slot.listed) return
+    slot.listed = true
     dirtyList.push(slot)
   }
 
@@ -184,38 +202,9 @@ export function createUniformArena(floats: number = 1 << 16): UniformArena {
         changed = true
       }
     } else if (values instanceof Float32Array) {
-      // Task 228j — THE F32 FAST PATH: a Float32Array load is already
-      // float32-rounded (fround is the identity on it), a TypedArray has no
-      // holes (the ?? 0 never fires) and its elements are numbers (the
-      // row-contract prologue cannot fire) — the per-lane machinery drops,
-      // the Task-179 NaN-stable compare stays. Bit-identical to the generic
-      // path for f32 sources (the demo's and the tests' dominant input).
-      // Unrolled ×4: the lanes walk is the record path's dominant cost at
-      // high load (a mat4 field = 16 lane iterations → 4).
-      const base = slot.base
-      const n = slot.size
-      let at = 0
-      for (; at + 4 <= n; at += 4) {
-        let b = base + at
-        let next = values[at]
-        let cur = buffer[b]
-        if (!(next !== next && cur !== cur) && next !== cur) { buffer[b] = next; changed = true }
-        next = values[at + 1]; cur = buffer[b + 1]
-        if (!(next !== next && cur !== cur) && next !== cur) { buffer[b + 1] = next; changed = true }
-        next = values[at + 2]; cur = buffer[b + 2]
-        if (!(next !== next && cur !== cur) && next !== cur) { buffer[b + 2] = next; changed = true }
-        next = values[at + 3]; cur = buffer[b + 3]
-        if (!(next !== next && cur !== cur) && next !== cur) { buffer[b + 3] = next; changed = true }
-      }
-      for (; at < n; at++) {
-        const next = values[at]
-        const cur = buffer[base + at]
-        if (next !== next && cur !== cur) continue
-        if (next !== cur) {
-          buffer[base + at] = next
-          changed = true
-        }
-      }
+      // Task 228k — the fork moved to writeF32 (the monomorphic entry —
+      // see the interface note); write() keeps the exact same dispatch.
+      return writeF32(slot, values)
     } else {
       // Task 185 — THE NESTED CONTRACT: rows flatten row-major (see the
       // module doc). The check costs one load + two cheap tests on the
@@ -238,6 +227,47 @@ export function createUniformArena(floats: number = 1 << 16): UniformArena {
           buffer[slot.base + at] = next
           changed = true
         }
+      }
+    }
+    if (changed) markDirty(slot)
+    return changed
+  }
+
+  /** Task 228k — THE MONOMORPHIC F32 WRITE (see the interface note): the
+   *  228j f32 fast path as its own entry point. A Float32Array load is
+   *  already float32-rounded (fround is the identity on it), a TypedArray
+   *  has no holes (the ?? 0 never fires) and its elements are numbers (the
+   *  row-contract prologue cannot fire) — the per-lane machinery drops,
+   *  the Task-179 NaN-stable compare stays. Unrolled ×4, and the equality
+   *  test LEADS: the steady-state lane (value unchanged — every static
+   *  uniform in every scene) pays ONE compare and branch instead of the
+   *  Task-179 NaN machinery's three; the guard fires only when the values
+   *  actually differ (both-NaN compares unequal in JS → enters the guard →
+   *  skips the store — the exact pre-reorder semantics). Bit-identical to
+   *  write()'s f32 branch. */
+  function writeF32(slot: UniformSlot, values: Float32Array): boolean {
+    let changed = false
+    const base = slot.base
+    const n = slot.size
+    let at = 0
+    for (; at + 4 <= n; at += 4) {
+      let b = base + at
+      let next = values[at]
+      let cur = buffer[b]
+      if (next !== cur && !(next !== next && cur !== cur)) { buffer[b] = next; changed = true }
+      next = values[at + 1]; cur = buffer[b + 1]
+      if (next !== cur && !(next !== next && cur !== cur)) { buffer[b + 1] = next; changed = true }
+      next = values[at + 2]; cur = buffer[b + 2]
+      if (next !== cur && !(next !== next && cur !== cur)) { buffer[b + 2] = next; changed = true }
+      next = values[at + 3]; cur = buffer[b + 3]
+      if (next !== cur && !(next !== next && cur !== cur)) { buffer[b + 3] = next; changed = true }
+    }
+    for (; at < n; at++) {
+      const next = values[at]
+      const cur = buffer[base + at]
+      if (next !== cur && !(next !== next && cur !== cur)) {
+        buffer[base + at] = next
+        changed = true
       }
     }
     if (changed) markDirty(slot)
@@ -480,7 +510,10 @@ export function createUniformArena(floats: number = 1 << 16): UniformArena {
   }
 
   function clearDirty(): void {
-    for (let i = 0; i < dirtyList.length; i++) dirtyList[i].dirty = false
+    for (let i = 0; i < dirtyList.length; i++) {
+      dirtyList[i].dirty = false
+      dirtyList[i].listed = false // Task 228k — the slot may re-dirty later
+    }
     dirtyList.length = 0
   }
 
@@ -496,6 +529,7 @@ export function createUniformArena(floats: number = 1 << 16): UniformArena {
       (type: string): UniformSlotBytes
     },
     write,
+    writeF32,
     writeFloat,
     readFloat,
     writeVec4,

@@ -3385,3 +3385,68 @@ audited: the indexed resolve + the pipeline cache already there (Task
 145/73), the sliceArena writes are fixed-width vec4 (fround legitimate
 for f64 inputs) — no WG edits needed. Cache bust v=242 (the dist bundle
 carries the kit).
+
+## Task 228k — ROUND TWO: another −27% on the library's high-load CPU
+
+THE TASK: «отлично, ищи еще возможности на еще 30%» — the second round on
+the same harness (kit-load-228j.mjs, the honest stash-A/B), the same
+bit-identity bar.
+
+THE SIX CUTS (each verified, each bit-identical):
+1. THE MONOMORPHIC F32 WRITE: write()'s dispatch ran typeof + instanceof
+   per call per field per record (17 megamorphic-ish calls per command per
+   frame — V8 can't inline a forked site). The fork moved to the record
+   loop (one instanceof per field); the new UniformArena.writeF32 is the
+   exact f32 fast path as its own entry — the single hottest win (record
+   −17% on its own). Bit-identical: the same body write()'s f32 branch
+   delegates to.
+2. THE COMPARE-REORDER: the equality test LEADS in the f32 lane walk —
+   the steady-state lane (16 of 17 fields, every static uniform in every
+   scene) pays ONE compare + branch instead of the Task-179 NaN
+   machinery's three; the guard fires only when values actually differ
+   (both-NaN compares unequal in JS → enters the guard → skips the store
+   — the exact pre-reorder semantics, proven by the arena suite).
+3. THE RING TWINS: drawRing is a compile-time constant of the command —
+   the default 1-ring shape (every demo, every test but the Task-227 ring
+   suite) gets a specialized record body: no cursor, no modulo, no
+   per-field indexed slot access (slot0 resolved at compile); the
+   Task-227 rolling-cursor twin stays verbatim for ring>1.
+4. THE SOLO LOOKAHEAD: a batch run of ONE (the next tape op is not the
+   same command on the same ring — the Task-227 absorb law's own rule)
+   draws immediately in the prologue's tail; the pend-and-flush round
+   trip (the run-start state writes + the next op's flush pair) collapses
+   to the classic call. Runs of 2+ absorb exactly as before. The emitted
+   GL call is bit-identical: same op, args, asserted state.
+5. THE LENGTH-GATED SUBMIT SWEEP: the Task-163 submit-all walked K
+   guard-returns per frame; it re-walks only when the command count
+   changes (a compile push), and invalidate() resets the gate for the
+   restore (ids died, the count didn't). Steady state: ONE compare/frame.
+6. THE DIRTY-LIST DEDUP — THE FOUND LEAK: UniformArena.dirtyList pushes
+   on EVERY false→true transition and NOBODY in the runtime consumes it
+   (the WG leg has its own sliceArena; store.ts its own) — under high
+   load the list grew a record per changed field per frame FOREVER (the
+   bench: ~123k stale entries per 480-frame run; a real app: ~KB/s of
+   garbage and a growing GC scan). The UniformSlot.listed flag makes the
+   list hold the since-clearDirty SET (the same set, no duplicates — the
+   arena suite's length/toContain expectations stay exact).
+
+THE NUMBERS (the same harness, stash-A/B, medians of 480×9):
+K=64 0.046→0.040ms (−13%), K=256 0.186→0.150ms (−19.4%), K=512
+0.499→0.363ms (−27.3%) — the round's mean −24.5%, the flagship K=512 row
+−27.3%. CUMULATIVE vs the pre-228j library: K=64 −30%, K=256 −36.7%
+(mean(64,256) −35%), plus the 228j GL-call classes (useProgram per frame
+256→1, boot links 256→1). The remaining CPU is the arena's mandatory
+change-detection walk — without an app-side no-mutation contract there
+is no legal cut left there; the two rounds took the honest ones.
+
+THE GATES: tsc 0; 2268/2268; the pixel gates 0 px maxdelta 0 vs
+out-228i-post on all four techs (the boot-race black flake fired THREE
+times this session — twice on the POST shots AND ONCE ON THE PRE STASH
+RUN, pinning it to the container, not the code; the healthy full
+snapshot is the canonical out-228k-post); the drag gate reproduced the
+228i pins EXACTLY on the valid re-run (366278/117858/0, fractions
+0.084/0.210/0.227 — the first drag run had a black canvas: fractions
+0.990 ×3 with 0 px diff = the boot race again, not a gate pass);
+verify-228d PASS; wgdrag PASS; the demo profiler at the pins (csm 135.3
+vs 135.9, vsm 67.8 vs 65.8, pcf 98 vs 98.6, basic 68.1 vs 67.2 — noise).
+v=243 (the dist bundle carries the kit).

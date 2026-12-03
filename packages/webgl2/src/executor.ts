@@ -59,6 +59,8 @@ export function createExecutor(options: GLExecutorOptions): GLExecutor {
   let samplerProgram = -1
   const samplerAsserted = new Array<boolean>(32).fill(false)
   const samplerTex = new Array<number>(64).fill(-1)
+  // Task 228k — the length-gated submit sweep (see run)
+  let seenCommandCount = 0
   let lastDepthTest = ''
   let lastCull = ''
   let lastFrontFace = ''
@@ -167,13 +169,38 @@ export function createExecutor(options: GLExecutorOptions): GLExecutor {
     // resolve). Buffers stay LAZY (ensureProgram at draw): a command the
     // frame never draws must not upload vertex data it may never use.
     // Steady state: one property check per command, zero GL calls.
-    for (let ci = 0; ci < commands.length; ci++) submitProgram(commands[ci]) // Task 228j: an indexed walk — no iterator allocation per frame
+    // Task 228k — the length-gated sweep: the Task-163 submit-all exists to
+    // catch commands this frame never saw; in the steady state (no boot, no
+    // restore) every programId is set and the walk was K guard-returns per
+    // frame. The command count changes exactly when a command compiles
+    // (the push) — the sweep re-walks ALL commands then; the invalidate()
+    // reset covers the restore (ids died, the count stayed). Steady state:
+    // ONE length compare per frame.
+    if (commands.length !== seenCommandCount) {
+      for (let ci = 0; ci < commands.length; ci++) submitProgram(commands[ci]) // Task 228j: an indexed walk — no iterator allocation per frame
+      seenCommandCount = commands.length
+    }
     for (let at = 0; at < view.count; at++) {
       const op = view.op[at]
       // Task 227 — the ROLLING CURSOR: the Draw op's spare payload word
       // (b) carries the ring index — the executor uploads and consumes the
       // slot the record wrote (0 = the legacy fixed slot).
-      if (op === 2) drawCommand(commands[view.a[at]], view.c[at], view.d[at], view.b[at])
+      if (op === 2) {
+        const command = commands[view.a[at]]
+        // Task 228k — THE SOLO LOOKAHEAD: a run of one (the next op is not
+        // the same command on the same ring) draws immediately in the
+        // prologue's tail — the batch tier's pend-and-flush round trip (the
+        // run-start state writes + the next op's flush pair) collapses to
+        // the classic call. Runs of 2+ absorb exactly as before (the
+        // Task-227 absorb law: the same command AND the same ring — the
+        // lookahead applies the same rule). The emitted GL call is
+        // bit-identical: same op, same args, same asserted state (the
+        // prologue ran before the draw in both shapes).
+        const nextAt = at + 1
+        const nextIsSame = nextAt < view.count && view.op[nextAt] === 2
+          && commands[view.a[nextAt]] === command && view.b[nextAt] === view.b[at]
+        drawCommand(command, view.c[at], view.d[at], view.b[at], nextIsSame)
+      }
       else {
         // Task 169/187: a non-Draw op ends the runs FIRST — their pending
         // draws were recorded for the state/target as they stood
@@ -231,7 +258,7 @@ export function createExecutor(options: GLExecutorOptions): GLExecutor {
     return id
   }
 
-  function drawCommand(command: CompiledCommand | undefined, count: number, instances: number, ringIndex = 0): void {
+  function drawCommand(command: CompiledCommand | undefined, count: number, instances: number, ringIndex = 0, nextIsSame = true): void {
     if (command === undefined) return
     const rich = command as CompiledCommand & {
       state: { depthTest: string; depthWrite: boolean; depthKey: string; cull: string; frontFace: 'cw' | 'ccw'; blend: { src: string; dst: string; equation: string } | null; blendKey: string }
@@ -271,14 +298,19 @@ export function createExecutor(options: GLExecutorOptions): GLExecutor {
         // under the state they were recorded with
         flushBatchElems()
         flushBatch()
-        batchCommand = command
-        batchRing = ringIndex
-        batchCounts[0] = count
-        batchInstances[0] = instances
-        batchLen = 1
-        batched = true
-        // fall through to the prologue ONCE — for the whole run; the draw
-        // itself stays PENDING in the batch (flushBatch emits it)
+        // Task 228k — the solo lookahead: a run of one skips the pend
+        // entirely (the tail's drawArrays fires immediately, same args and
+        // state as the flush would have emitted).
+        if (nextIsSame) {
+          batchCommand = command
+          batchRing = ringIndex
+          batchCounts[0] = count
+          batchInstances[0] = instances
+          batchLen = 1
+          batched = true
+        }
+        // fall through to the prologue — for the whole run when batched;
+        // the draw itself stays PENDING in the batch (flushBatch emits it)
       } else if (multiDrawElemsFn !== undefined && rich.indices !== undefined) {
         // Task 227 — the ring index joins the indexed run's absorb law too.
         if (command === batchElemsCommand && ringIndex === batchElemsRing && batchElemsLen < MAX_BATCH) {
@@ -291,16 +323,21 @@ export function createExecutor(options: GLExecutorOptions): GLExecutor {
         // under the state they were recorded with
         flushBatch()
         flushBatchElems()
-        batchElemsCommand = command
-        batchElemsRing = ringIndex
-        batchElemsCounts[0] = count
-        batchElemsInstances[0] = instances
-        batchElemsLen = 1
-        batchElemsTwoByte = rich.indices.data instanceof Uint16Array
-        batched = true
-        // fall through to the prologue ONCE — for the whole run; member 0's
-        // pass creates the element buffer lazily (the Task-180 discipline),
-        // the draw itself stays PENDING in the batch (flushBatchElems emits it)
+        // Task 228k — the solo lookahead (see the arrays branch): a run of
+        // one rides the classic immediate draw, no pend, no flush round trip.
+        if (nextIsSame) {
+          batchElemsCommand = command
+          batchElemsRing = ringIndex
+          batchElemsCounts[0] = count
+          batchElemsInstances[0] = instances
+          batchElemsLen = 1
+          batchElemsTwoByte = rich.indices.data instanceof Uint16Array
+          batched = true
+        }
+        // fall through to the prologue — for the whole run when batched;
+        // member 0's pass creates the element buffer lazily (the Task-180
+        // discipline), the draw itself stays PENDING in the batch
+        // (flushBatchElems emits it)
       } else {
         // the facade lacks the indexed batch call — the classic path, and
         // any pending run of either kind must not absorb this draw
@@ -525,6 +562,8 @@ export function createExecutor(options: GLExecutorOptions): GLExecutor {
     samplerProgram = -1
     samplerTex.fill(-1)
     samplerAsserted.fill(false)
+    // Task 228k — the restore re-walks the sweep (ids died, the count didn't)
+    seenCommandCount = 0
     for (const command of commands) {
       if (command === undefined) continue
       const rich = command as CompiledCommand & {

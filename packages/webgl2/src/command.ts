@@ -127,6 +127,9 @@ interface UniformField {
    *  ctx.drawRing; position 0 is the legacy slot — a drawRing of 1 keeps
    *  every shape byte-identical to the pre-227 frames). */
   readonly slots: UniformSlot[]
+  /** Task 228k — the ring-0 slot, resolved at compile: the single-ring twin
+   *  reads one property instead of an indexed access + non-null assert. */
+  readonly slot0: UniformSlot
   /** Task 228j — the RESOLVER KIND, decided at compile (resolve()'s branch
    *  chain ran per field per record: K commands × F fields × 60fps of
    *  typeof tests + a spec.uniforms[name] hash lookup). The declared value
@@ -209,7 +212,7 @@ export function compileDrawSpec(spec: DrawSpec, ctx: GLCompileContext): Compiled
         : typeof declared === 'object' && declared !== null && 'peek' in declared
           ? 'signal'
           : 'static'
-    return { name: info.name, type: info.type, slots, declared, kind }
+    return { name: info.name, type: info.type, slots, slot0: slots[0]!, declared, kind }
   }
 
   // Task 227 — the command's own cursor: a monotonic count mod the ring
@@ -222,8 +225,50 @@ export function compileDrawSpec(spec: DrawSpec, ctx: GLCompileContext): Compiled
   // covers the shadow+main+compose shape).
   let recordCursor = 0
 
-  function record(props: unknown, frameCtx: { time: number; dt: number; aspect: number }, writer: TapeWriter): void {
+  // Task 228k — the static-count hoist: resolveNumber ran resolve()'s branch
+  // chain per record; a static number (every demo, every test but the
+  // dynamic-count suite) folds to the compile-time constant. The fold fires
+  // ONLY for typeof number — non-number dynamics keep the exact
+  // resolveNumber semantics (a static non-number resolves to 0, never
+  // reaching this fold).
+  const countStatic = typeof spec.count === 'number' ? spec.count : null
+  const instancesStatic = typeof spec.instances === 'number' ? spec.instances : null
+
+  // Task 228k — the RING TWINS: drawRing is a compile-time constant of the
+  // command. The default 1-ring shape (every demo, every test but the
+  // Task-227 ring suite) has exactly ONE live slot per field — the
+  // specialized twin drops the per-record cursor, the modulo and the
+  // per-field indexed slot access; the generic twin keeps the Task-227
+  // rolling-cursor semantics verbatim. The Draw op's payload word carries
+  // ring 0 in both shapes — the executor reads the same value.
+  function recordSingleRing(props: unknown, frameCtx: { time: number; dt: number; aspect: number }, writer: TapeWriter): void {
     command.lastProps = props
+    const arena = ctx.arena
+    for (let fi = 0; fi < fields.length; fi++) {
+      const field = fields[fi]
+      let value: unknown
+      switch (field.kind) {
+        case 'fn': value = (field.declared as (p: unknown, c: unknown) => unknown)(props, frameCtx); break
+        case 'signal': value = (field.declared as { peek(): unknown }).peek(); break
+        case 'static': value = field.declared; break
+        default: continue
+      }
+      if (value !== undefined) {
+        // Task 228k — the fork at the field, the monomorphic write: one
+        // instanceof per field, then the inlined f32 path — write()'s own
+        // typeof + instanceof dispatch ran per call per field per record.
+        if (value instanceof Float32Array) arena.writeF32(field.slot0, value)
+        else arena.write(field.slot0, value as ArrayLike<number>)
+      }
+    }
+    const count = countStatic !== null ? countStatic : resolveNumber(spec.count, props, frameCtx)
+    const instances = instancesStatic !== null ? instancesStatic : (spec.instances === undefined ? 1 : resolveNumber(spec.instances, props, frameCtx))
+    writer.emit(OpCode.Draw, id, 0, count, instances)
+  }
+
+  function recordRing(props: unknown, frameCtx: { time: number; dt: number; aspect: number }, writer: TapeWriter): void {
+    command.lastProps = props
+    const arena = ctx.arena
     const ringIndex = recordCursor % ctx.drawRing
     recordCursor = recordCursor + 1 // a plain double — % stays exact past 2^31, no wrap hazards on the ring
     for (let fi = 0; fi < fields.length; fi++) {
@@ -239,10 +284,14 @@ export function compileDrawSpec(spec: DrawSpec, ctx: GLCompileContext): Compiled
         case 'static': value = field.declared; break
         default: continue
       }
-      if (value !== undefined) ctx.arena.write(field.slots[ringIndex]!, value as ArrayLike<number>)
+      if (value !== undefined) {
+        // Task 228k — the fork at the field (see recordSingleRing)
+        if (value instanceof Float32Array) arena.writeF32(field.slots[ringIndex]!, value)
+        else arena.write(field.slots[ringIndex]!, value as ArrayLike<number>)
+      }
     }
-    const count = resolveNumber(spec.count, props, frameCtx)
-    const instances = spec.instances === undefined ? 1 : resolveNumber(spec.instances, props, frameCtx)
+    const count = countStatic !== null ? countStatic : resolveNumber(spec.count, props, frameCtx)
+    const instances = instancesStatic !== null ? instancesStatic : (spec.instances === undefined ? 1 : resolveNumber(spec.instances, props, frameCtx))
     // the ring index rides the Draw op's spare payload word (b) — the
     // executor uploads and binds the slot the record wrote
     writer.emit(OpCode.Draw, id, ringIndex, count, instances)
@@ -250,7 +299,7 @@ export function compileDrawSpec(spec: DrawSpec, ctx: GLCompileContext): Compiled
 
   const command: CompiledCommand = {
     id,
-    record,
+    record: ctx.drawRing === 1 ? recordSingleRing : recordRing,
     lastProps: undefined,
     bindings,
   } as never as CompiledCommand & { state: CompiledState; fields: UniformField[]; samplers: SamplerField[]; attributes: typeof attributes; glsl: DrawSpec['shader']['glsl'] }

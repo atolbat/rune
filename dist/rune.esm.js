@@ -698,6 +698,9 @@ function createUniformArena(floats = 1 << 16) {
     if (slot.dirty)
       return;
     slot.dirty = true;
+    if (slot.listed)
+      return;
+    slot.listed = true;
     dirtyList.push(slot);
   }
   function alloc(sizeOrType) {
@@ -741,46 +744,7 @@ function createUniformArena(floats = 1 << 16) {
         changed = true;
       }
     } else if (values instanceof Float32Array) {
-      const base = slot.base;
-      const n = slot.size;
-      let at = 0;
-      for (;at + 4 <= n; at += 4) {
-        let b = base + at;
-        let next = values[at];
-        let cur = buffer[b];
-        if (!(next !== next && cur !== cur) && next !== cur) {
-          buffer[b] = next;
-          changed = true;
-        }
-        next = values[at + 1];
-        cur = buffer[b + 1];
-        if (!(next !== next && cur !== cur) && next !== cur) {
-          buffer[b + 1] = next;
-          changed = true;
-        }
-        next = values[at + 2];
-        cur = buffer[b + 2];
-        if (!(next !== next && cur !== cur) && next !== cur) {
-          buffer[b + 2] = next;
-          changed = true;
-        }
-        next = values[at + 3];
-        cur = buffer[b + 3];
-        if (!(next !== next && cur !== cur) && next !== cur) {
-          buffer[b + 3] = next;
-          changed = true;
-        }
-      }
-      for (;at < n; at++) {
-        const next = values[at];
-        const cur = buffer[base + at];
-        if (next !== next && cur !== cur)
-          continue;
-        if (next !== cur) {
-          buffer[base + at] = next;
-          changed = true;
-        }
-      }
+      return writeF32(slot, values);
     } else {
       const first = values[0];
       if (first !== null && first !== undefined && typeof first === "object" && (Array.isArray(first) || ArrayBuffer.isView(first))) {
@@ -795,6 +759,50 @@ function createUniformArena(floats = 1 << 16) {
           buffer[slot.base + at] = next;
           changed = true;
         }
+      }
+    }
+    if (changed)
+      markDirty(slot);
+    return changed;
+  }
+  function writeF32(slot, values) {
+    let changed = false;
+    const base = slot.base;
+    const n = slot.size;
+    let at = 0;
+    for (;at + 4 <= n; at += 4) {
+      let b = base + at;
+      let next = values[at];
+      let cur = buffer[b];
+      if (next !== cur && !(next !== next && cur !== cur)) {
+        buffer[b] = next;
+        changed = true;
+      }
+      next = values[at + 1];
+      cur = buffer[b + 1];
+      if (next !== cur && !(next !== next && cur !== cur)) {
+        buffer[b + 1] = next;
+        changed = true;
+      }
+      next = values[at + 2];
+      cur = buffer[b + 2];
+      if (next !== cur && !(next !== next && cur !== cur)) {
+        buffer[b + 2] = next;
+        changed = true;
+      }
+      next = values[at + 3];
+      cur = buffer[b + 3];
+      if (next !== cur && !(next !== next && cur !== cur)) {
+        buffer[b + 3] = next;
+        changed = true;
+      }
+    }
+    for (;at < n; at++) {
+      const next = values[at];
+      const cur = buffer[base + at];
+      if (next !== cur && !(next !== next && cur !== cur)) {
+        buffer[base + at] = next;
+        changed = true;
       }
     }
     if (changed)
@@ -1019,8 +1027,10 @@ function createUniformArena(floats = 1 << 16) {
     }
   }
   function clearDirty() {
-    for (let i = 0;i < dirtyList.length; i++)
+    for (let i = 0;i < dirtyList.length; i++) {
       dirtyList[i].dirty = false;
+      dirtyList[i].listed = false;
+    }
     dirtyList.length = 0;
   }
   function used() {
@@ -1033,6 +1043,7 @@ function createUniformArena(floats = 1 << 16) {
     },
     alloc,
     write,
+    writeF32,
     writeFloat,
     readFloat,
     writeVec4,
@@ -8066,11 +8077,44 @@ function compileDrawSpec(spec, ctx) {
       slots.push(ctx.arena.alloc(info.size));
     const declared = spec.uniforms?.[info.name];
     const kind = declared === undefined ? "none" : typeof declared === "function" ? "fn" : typeof declared === "object" && declared !== null && ("peek" in declared) ? "signal" : "static";
-    return { name: info.name, type: info.type, slots, declared, kind };
+    return { name: info.name, type: info.type, slots, slot0: slots[0], declared, kind };
   }
   let recordCursor = 0;
-  function record(props, frameCtx, writer) {
+  const countStatic = typeof spec.count === "number" ? spec.count : null;
+  const instancesStatic = typeof spec.instances === "number" ? spec.instances : null;
+  function recordSingleRing(props, frameCtx, writer) {
     command.lastProps = props;
+    const arena = ctx.arena;
+    for (let fi = 0;fi < fields.length; fi++) {
+      const field = fields[fi];
+      let value;
+      switch (field.kind) {
+        case "fn":
+          value = field.declared(props, frameCtx);
+          break;
+        case "signal":
+          value = field.declared.peek();
+          break;
+        case "static":
+          value = field.declared;
+          break;
+        default:
+          continue;
+      }
+      if (value !== undefined) {
+        if (value instanceof Float32Array)
+          arena.writeF32(field.slot0, value);
+        else
+          arena.write(field.slot0, value);
+      }
+    }
+    const count = countStatic !== null ? countStatic : resolveNumber(spec.count, props, frameCtx);
+    const instances = instancesStatic !== null ? instancesStatic : spec.instances === undefined ? 1 : resolveNumber(spec.instances, props, frameCtx);
+    writer.emit(OpCode.Draw, id, 0, count, instances);
+  }
+  function recordRing(props, frameCtx, writer) {
+    command.lastProps = props;
+    const arena = ctx.arena;
     const ringIndex = recordCursor % ctx.drawRing;
     recordCursor = recordCursor + 1;
     for (let fi = 0;fi < fields.length; fi++) {
@@ -8089,16 +8133,20 @@ function compileDrawSpec(spec, ctx) {
         default:
           continue;
       }
-      if (value !== undefined)
-        ctx.arena.write(field.slots[ringIndex], value);
+      if (value !== undefined) {
+        if (value instanceof Float32Array)
+          arena.writeF32(field.slots[ringIndex], value);
+        else
+          arena.write(field.slots[ringIndex], value);
+      }
     }
-    const count = resolveNumber(spec.count, props, frameCtx);
-    const instances = spec.instances === undefined ? 1 : resolveNumber(spec.instances, props, frameCtx);
+    const count = countStatic !== null ? countStatic : resolveNumber(spec.count, props, frameCtx);
+    const instances = instancesStatic !== null ? instancesStatic : spec.instances === undefined ? 1 : resolveNumber(spec.instances, props, frameCtx);
     writer.emit(OpCode.Draw, id, ringIndex, count, instances);
   }
   const command = {
     id,
-    record,
+    record: ctx.drawRing === 1 ? recordSingleRing : recordRing,
     lastProps: undefined,
     bindings
   };
@@ -8176,6 +8224,7 @@ function createExecutor(options) {
   let samplerProgram = -1;
   const samplerAsserted = new Array(32).fill(false);
   const samplerTex = new Array(64).fill(-1);
+  let seenCommandCount = 0;
   let lastDepthTest = "";
   let lastCull = "";
   let lastFrontFace = "";
@@ -8228,13 +8277,19 @@ function createExecutor(options) {
     batchElemsCommand = undefined;
   }
   function run(view) {
-    for (let ci = 0;ci < commands.length; ci++)
-      submitProgram(commands[ci]);
+    if (commands.length !== seenCommandCount) {
+      for (let ci = 0;ci < commands.length; ci++)
+        submitProgram(commands[ci]);
+      seenCommandCount = commands.length;
+    }
     for (let at = 0;at < view.count; at++) {
       const op = view.op[at];
-      if (op === 2)
-        drawCommand(commands[view.a[at]], view.c[at], view.d[at], view.b[at]);
-      else {
+      if (op === 2) {
+        const command = commands[view.a[at]];
+        const nextAt = at + 1;
+        const nextIsSame = nextAt < view.count && view.op[nextAt] === 2 && commands[view.a[nextAt]] === command && view.b[nextAt] === view.b[at];
+        drawCommand(command, view.c[at], view.d[at], view.b[at], nextIsSame);
+      } else {
         flushBatchElems();
         flushBatch();
         if (op === 1)
@@ -8266,7 +8321,7 @@ function createExecutor(options) {
     }
     return id;
   }
-  function drawCommand(command, count, instances, ringIndex = 0) {
+  function drawCommand(command, count, instances, ringIndex = 0, nextIsSame = true) {
     if (command === undefined)
       return;
     const rich = command;
@@ -8282,12 +8337,14 @@ function createExecutor(options) {
         }
         flushBatchElems();
         flushBatch();
-        batchCommand = command;
-        batchRing = ringIndex;
-        batchCounts[0] = count;
-        batchInstances[0] = instances;
-        batchLen = 1;
-        batched = true;
+        if (nextIsSame) {
+          batchCommand = command;
+          batchRing = ringIndex;
+          batchCounts[0] = count;
+          batchInstances[0] = instances;
+          batchLen = 1;
+          batched = true;
+        }
       } else if (multiDrawElemsFn !== undefined && rich.indices !== undefined) {
         if (command === batchElemsCommand && ringIndex === batchElemsRing && batchElemsLen < MAX_BATCH) {
           batchElemsCounts[batchElemsLen] = count;
@@ -8297,13 +8354,15 @@ function createExecutor(options) {
         }
         flushBatch();
         flushBatchElems();
-        batchElemsCommand = command;
-        batchElemsRing = ringIndex;
-        batchElemsCounts[0] = count;
-        batchElemsInstances[0] = instances;
-        batchElemsLen = 1;
-        batchElemsTwoByte = rich.indices.data instanceof Uint16Array;
-        batched = true;
+        if (nextIsSame) {
+          batchElemsCommand = command;
+          batchElemsRing = ringIndex;
+          batchElemsCounts[0] = count;
+          batchElemsInstances[0] = instances;
+          batchElemsLen = 1;
+          batchElemsTwoByte = rich.indices.data instanceof Uint16Array;
+          batched = true;
+        }
       } else {
         flushBatchElems();
         flushBatch();
@@ -8437,6 +8496,7 @@ function createExecutor(options) {
     samplerProgram = -1;
     samplerTex.fill(-1);
     samplerAsserted.fill(false);
+    seenCommandCount = 0;
     for (const command of commands) {
       if (command === undefined)
         continue;
