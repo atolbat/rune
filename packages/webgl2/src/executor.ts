@@ -507,16 +507,21 @@ export function createExecutor(options: GLExecutorOptions): GLExecutor {
         // (a closure per GL type) — the per-draw setByType chain (up to 5
         // string compares per field per draw) collapses to one call.
         upload?: (programId: number, name: string, values: Float32Array) => void
-        // Task 228j — the ring-0 fast cache: drawRing=1 (the default and
-        // the demo's shape) makes slot0/view0 compile-time constants of the
-        // field — one property read instead of the double indexed access +
-        // nullish coalesce + two view undefined checks, per field per draw.
-        slot0?: { base: number; size: number; dirty: boolean }
+        // Task 228j/228l — the ring-0 fast cache: drawRing=1 (the default
+        // and the demo's shape) makes slot0/view0 compile-time constants of
+        // the field. Task 228l: compile ALWAYS provides slot0 (the toField
+        // literal) — the lazy `?? (field.slot0 = …)` memo is gone (it was
+        // a nullish test per field per draw plus a post-construction
+        // property add on the first draw).
+        slot0: { base: number; size: number; dirty: boolean }
         view0?: Float32Array
       }
-      const slot = ringIndex === 0
-        ? (field.slot0 ?? (field.slot0 = field.slots[0]!))
-        : (field.slots[ringIndex] ?? field.slots[0]!)
+      // Task 228l — the nullish guards dropped: slots.length ===
+      // ctx.drawRing (the ring invariant) and ringIndex < drawRing rides
+      // the Draw op's payload word, so both accesses are direct; the `??`
+      // pair cost a nullish test per field per draw for a case the
+      // compiler cannot produce.
+      const slot = ringIndex === 0 ? field.slot0 : field.slots[ringIndex]!
       if (!slot.dirty) continue
       // Task 165 — the slice-view twin of the WG executor's Task-145 cache:
       // the arena window is a compile-time constant of the field, but the

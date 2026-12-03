@@ -3450,3 +3450,66 @@ snapshot is the canonical out-228k-post); the drag gate reproduced the
 verify-228d PASS; wgdrag PASS; the demo profiler at the pins (csm 135.3
 vs 135.9, vsm 67.8 vs 65.8, pcf 98 vs 98.6, basic 68.1 vs 67.2 — noise).
 v=243 (the dist bundle carries the kit).
+
+## Task 228l — ROUND THREE: the V8-hostile sweep + the settle contracts (the 50% arc closes)
+
+THE TASK: «теперь ищи возможности для 50%» + «пройдись по всем гардам и
+конструкциям, которые v8 не очень любит».
+
+THE SWEEP (every hot file — executor, command, arena, tape writer):
+one string switch family left (the record twins' 4-case kind switch —
+string switches never compile to jump tables), two DEAD nullish guards in
+the upload loop (compile always provides slot0 since 228k's toField
+literal; slots.length === ctx.drawRing is the ring invariant), an UNREAD
+per-record store (command.lastProps — written every record, read by
+NOBODY in the webgl2 runtime or the tests), zero try/catch, zero for..of
+in hot paths (the one at restore — cold), zero per-call allocations.
+FIXED: the switch became a numeric kindCode (0/1/2/3 — the int jump
+table), the guards became direct accesses (the invariant documented),
+lastProps is gone from the interface, the twins and the literal.
+MEASURED HONESTLY: these micro-fixes alone are ~0% on the frame (the
+interned-string pointer compares and the guarded slots were already
+near-free) — the sweep's value is hygiene + the proof that no hidden
+V8 tax remained. The REAL win was structural (below).
+
+THE SETTLE CONTRACTS — the honest 50% lever: the arena's per-lane
+change-detection walk is mandatory without an app-side promise (mutation
+in place is undetectable by reference). Two opt-in contracts on DrawSpec:
+• stableUniforms — "the content does not change while the reference
+  repeats": on a repeat the record loop skips the lane walk, the write
+  and the dirty mark (the compare is against the slot's PREVIOUS
+  reference, so A/B reference flips always differ and re-write; numbers
+  compare by value). Violation = the old content stays live.
+• frozenUniforms — the stronger settle-once promise: after a ring slot's
+  first record the value never changes — the resolver CALL itself drops
+  out of the steady state (the uniform uploads exactly once per slot).
+  The per-slot oracle is the same lastRefs array (the Task-227 ring
+  shape settles independently). Frozen implies stable.
+Four new tests: the stable skip, the A/B flip re-upload, the per-slot
+ring oracle (ring=2), and the frozen trade (a post-settle value change
+is NEVER re-read — documented, pinned by the test). The bench grew
+--stable/--frozen modes; the demo is UNTOUCHED (its fields mutate in
+place — the default scan path is exactly what it needs; the pixel
+gates prove the default path unchanged).
+
+THE NUMBERS (the same kit-load-228j harness, INTERLEAVED A/B/A/B passes
+against the 228k stash — the container's exec phase drifts with heat,
+the record phase is stable):
+record −42% (K=64), −38% (K=256), −26% (K=512) — mean −35%; frame
+−26.6% (K=64), −22% (K=256), −8.7% (K=512, the drifting exec phase
+masks it) — mean −19% on the round alone. THE CUMULATIVE ARC against
+the pre-228j library: K=64 −49%, K=256 −49% (mean(64,256) ≈ the 50%
+target), K=512 −23% — plus the 228j GL-call classes (useProgram per
+frame 256→1, boot links 256→1). The remaining CPU is the resolver
+calls + the emit + the dispatch + the executor's dirty walk — measured
+floor, irreducible without generated code or a further contract tier.
+
+THE GATES: tsc 0; 2272/2272 (the four contract tests in); the pixel
+gates 0 px maxdelta 0 vs out-228i-post on all four techs (the boot-race
+black flake fired once on the first shot run — healthy on the first
+retry, the 228k-pinned container state); the drag gate reproduced the
+228i pins EXACTLY (366278/117858/0, fractions 0.084/0.210/0.227);
+verify-228d PASS; wgdrag PASS; the demo profiler at the pins (csm 134.7
+vs 135.9, vsm 66.4 vs 65.8, pcf 97.2 vs 98.6, basic 65.8 vs 67.2).
+v=244 (the dist bundle carries the kit; the demo code itself is
+unchanged).

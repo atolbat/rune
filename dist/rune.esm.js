@@ -8077,32 +8077,45 @@ function compileDrawSpec(spec, ctx) {
       slots.push(ctx.arena.alloc(info.size));
     const declared = spec.uniforms?.[info.name];
     const kind = declared === undefined ? "none" : typeof declared === "function" ? "fn" : typeof declared === "object" && declared !== null && ("peek" in declared) ? "signal" : "static";
-    return { name: info.name, type: info.type, slots, slot0: slots[0], declared, kind };
+    const kindCode = kind === "fn" ? 0 : kind === "signal" ? 1 : kind === "static" ? 2 : 3;
+    const stableNames = spec.stableUniforms;
+    const frozenNames = spec.frozenUniforms;
+    const stable = stableNames?.includes(info.name) === true;
+    const frozen = frozenNames?.includes(info.name) === true;
+    return { name: info.name, type: info.type, slots, slot0: slots[0], declared, kind, kindCode, stable, frozen, lastRefs: new Array(ctx.drawRing) };
   }
   let recordCursor = 0;
   const countStatic = typeof spec.count === "number" ? spec.count : null;
   const instancesStatic = typeof spec.instances === "number" ? spec.instances : null;
   function recordSingleRing(props, frameCtx, writer) {
-    command.lastProps = props;
     const arena = ctx.arena;
     for (let fi = 0;fi < fields.length; fi++) {
       const field = fields[fi];
       let value;
-      switch (field.kind) {
-        case "fn":
+      switch (field.kindCode) {
+        case 0:
           value = field.declared(props, frameCtx);
           break;
-        case "signal":
+        case 1:
           value = field.declared.peek();
           break;
-        case "static":
+        case 2:
           value = field.declared;
           break;
         default:
           continue;
       }
       if (value !== undefined) {
-        if (value instanceof Float32Array)
+        if (field.stable || field.frozen) {
+          const last = field.lastRefs[0];
+          if (field.frozen ? last !== undefined : last === value)
+            continue;
+          if (value instanceof Float32Array)
+            arena.writeF32(field.slot0, value);
+          else
+            arena.write(field.slot0, value);
+          field.lastRefs[0] = value;
+        } else if (value instanceof Float32Array)
           arena.writeF32(field.slot0, value);
         else
           arena.write(field.slot0, value);
@@ -8113,28 +8126,36 @@ function compileDrawSpec(spec, ctx) {
     writer.emit(OpCode.Draw, id, 0, count, instances);
   }
   function recordRing(props, frameCtx, writer) {
-    command.lastProps = props;
     const arena = ctx.arena;
     const ringIndex = recordCursor % ctx.drawRing;
     recordCursor = recordCursor + 1;
     for (let fi = 0;fi < fields.length; fi++) {
       const field = fields[fi];
       let value;
-      switch (field.kind) {
-        case "fn":
+      switch (field.kindCode) {
+        case 0:
           value = field.declared(props, frameCtx);
           break;
-        case "signal":
+        case 1:
           value = field.declared.peek();
           break;
-        case "static":
+        case 2:
           value = field.declared;
           break;
         default:
           continue;
       }
       if (value !== undefined) {
-        if (value instanceof Float32Array)
+        if (field.stable || field.frozen) {
+          const last = field.lastRefs[ringIndex];
+          if (field.frozen ? last !== undefined : last === value)
+            continue;
+          if (value instanceof Float32Array)
+            arena.writeF32(field.slots[ringIndex], value);
+          else
+            arena.write(field.slots[ringIndex], value);
+          field.lastRefs[ringIndex] = value;
+        } else if (value instanceof Float32Array)
           arena.writeF32(field.slots[ringIndex], value);
         else
           arena.write(field.slots[ringIndex], value);
@@ -8147,7 +8168,6 @@ function compileDrawSpec(spec, ctx) {
   const command = {
     id,
     record: ctx.drawRing === 1 ? recordSingleRing : recordRing,
-    lastProps: undefined,
     bindings
   };
   const rich = command;
@@ -8459,7 +8479,7 @@ function createExecutor(options) {
     const rich = command;
     for (let f = 0;f < rich.fields.length; f++) {
       const field = rich.fields[f];
-      const slot = ringIndex === 0 ? field.slot0 ?? (field.slot0 = field.slots[0]) : field.slots[ringIndex] ?? field.slots[0];
+      const slot = ringIndex === 0 ? field.slot0 : field.slots[ringIndex];
       if (!slot.dirty)
         continue;
       let view;

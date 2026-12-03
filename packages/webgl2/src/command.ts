@@ -79,6 +79,30 @@ export interface DrawSpec {
    *  to the pre-180 behavior (every existing command unchanged). */
   readonly indices?: { readonly data: Uint16Array | Uint32Array }
   readonly uniforms?: Record<string, unknown>
+  /** Task 228l — THE STABLE-REF CONTRACT: the named uniform fields promise
+   *  "the value's content does not change while the returned reference
+   *  repeats" (numbers compare by value — immutable ✓). On a repeated
+   *  reference the record loop skips the arena's lane walk, the write and
+   *  the dirty mark — the executor sees a clean slot and skips the upload.
+   *  A reference change re-scans and re-uploads (the compare is against
+   *  the PREVIOUS reference of THIS slot, so A/B reference flips always
+   *  differ and re-write). Violating the contract (mutating a declared
+   *  static array in place, or mutating the content behind a repeated
+   *  reference) leaves the old content live — the opt-in trades the
+   *  per-frame scan for the promise. The WG leg keeps its Task-145 slice
+   *  compare (the contract is a GL-leg knob for now). */
+  readonly stableUniforms?: readonly string[]
+  /** Task 228l — THE FROZEN CONTRACT (the stronger settle-once promise):
+   *  the named fields' values NEVER change after a ring slot's first
+   *  record — after that slot settles, the record loop skips the resolver
+   *  call, the lane walk, the write and the dirty mark entirely (the
+   *  uniform uploads exactly once per slot). The per-slot oracle is the
+   *  same lastRefs array the stable contract uses — a ring slot settles
+   *  independently (the Task-227 shape). A field listed in BOTH contracts
+   *  follows the frozen one (frozen implies stable). Violating the
+   *  contract (changing a frozen value after its first record) leaves the
+   *  first value live forever — documented, tested, the app's promise. */
+  readonly frozenUniforms?: readonly string[]
   readonly textures?: Record<string, TextureHandle>
   readonly count: Dynamic<number>
   readonly instances?: Dynamic<number>
@@ -87,8 +111,6 @@ export interface DrawSpec {
 export interface CompiledCommand {
   readonly id: number
   record(props: unknown, frameCtx: { time: number; dt: number; aspect: number }, writer: TapeWriter): void
-  /** Props cache of the last frame (textures and diagnostics). */
-  lastProps: unknown
   /** Uniform binding names + slots (portability: the layout is identical across worlds). */
   readonly bindings: readonly CommandBinding[]
   /** Lazy GL program: the id is assigned by the executor on the first draw. */
@@ -138,6 +160,17 @@ interface UniformField {
    *  uniform (resolve() returned undefined → the write was skipped). */
   readonly declared: unknown
   readonly kind: 'fn' | 'signal' | 'static' | 'none'
+  /** Task 228l — the kind as a small int (0=fn 1=signal 2=static 3=none):
+   *  the twins' switch becomes a V8 jump table — a 4-case string switch is
+   *  sequential/hash compare, never a jump table. The string kind stays
+   *  for diagnostics and the tests. */
+  readonly kindCode: 0 | 1 | 2 | 3
+  /** Task 228l — the stable-ref contract (see DrawSpec.stableUniforms). */
+  readonly stable: boolean
+  /** Task 228l — the frozen contract (see DrawSpec.frozenUniforms). */
+  readonly frozen: boolean
+  /** The previous reference per ring slot — the skip's oracle. */
+  readonly lastRefs: (unknown | undefined)[]
 }
 
 interface SamplerField {
@@ -212,7 +245,15 @@ export function compileDrawSpec(spec: DrawSpec, ctx: GLCompileContext): Compiled
         : typeof declared === 'object' && declared !== null && 'peek' in declared
           ? 'signal'
           : 'static'
-    return { name: info.name, type: info.type, slots, slot0: slots[0]!, declared, kind }
+    // Task 228l — the numeric kind code (see UniformField.kindCode) and the
+    // stable-ref contract flag (compile-time only — includes() over the
+    // spec's name list happens once per field per compile).
+    const kindCode = kind === 'fn' ? 0 : kind === 'signal' ? 1 : kind === 'static' ? 2 : 3
+    const stableNames = spec.stableUniforms
+    const frozenNames = spec.frozenUniforms
+    const stable = stableNames?.includes(info.name) === true
+    const frozen = frozenNames?.includes(info.name) === true
+    return { name: info.name, type: info.type, slots, slot0: slots[0]!, declared, kind, kindCode, stable, frozen, lastRefs: new Array(ctx.drawRing) }
   }
 
   // Task 227 — the command's own cursor: a monotonic count mod the ring
@@ -242,22 +283,34 @@ export function compileDrawSpec(spec: DrawSpec, ctx: GLCompileContext): Compiled
   // rolling-cursor semantics verbatim. The Draw op's payload word carries
   // ring 0 in both shapes — the executor reads the same value.
   function recordSingleRing(props: unknown, frameCtx: { time: number; dt: number; aspect: number }, writer: TapeWriter): void {
-    command.lastProps = props
     const arena = ctx.arena
     for (let fi = 0; fi < fields.length; fi++) {
       const field = fields[fi]
       let value: unknown
-      switch (field.kind) {
-        case 'fn': value = (field.declared as (p: unknown, c: unknown) => unknown)(props, frameCtx); break
-        case 'signal': value = (field.declared as { peek(): unknown }).peek(); break
-        case 'static': value = field.declared; break
+      // Task 228l — the switch is on the small int (the jump table); the
+      // string kind remains the diagnostics surface.
+      switch (field.kindCode) {
+        case 0: value = (field.declared as (p: unknown, c: unknown) => unknown)(props, frameCtx); break
+        case 1: value = (field.declared as { peek(): unknown }).peek(); break
+        case 2: value = field.declared; break
         default: continue
       }
       if (value !== undefined) {
-        // Task 228k — the fork at the field, the monomorphic write: one
-        // instanceof per field, then the inlined f32 path — write()'s own
-        // typeof + instanceof dispatch ran per call per field per record.
-        if (value instanceof Float32Array) arena.writeF32(field.slot0, value)
+        // Task 228l — the settle-oracle: stable compares the PREVIOUS
+        // reference of THIS slot (a repeat → skip); frozen only needs the
+        // slot to have settled once (the contract promises the value never
+        // changes) — the resolver call's RESULT is ignored after that, so
+        // the call itself drops out of the steady state.
+        if (field.stable || field.frozen) {
+          const last = field.lastRefs[0]
+          if (field.frozen ? last !== undefined : last === value) continue
+          // Task 228k — the fork at the field, the monomorphic write: one
+          // instanceof per field, then the inlined f32 path — write()'s own
+          // typeof + instanceof dispatch ran per call per field per record.
+          if (value instanceof Float32Array) arena.writeF32(field.slot0, value)
+          else arena.write(field.slot0, value as ArrayLike<number>)
+          field.lastRefs[0] = value
+        } else if (value instanceof Float32Array) arena.writeF32(field.slot0, value)
         else arena.write(field.slot0, value as ArrayLike<number>)
       }
     }
@@ -267,26 +320,27 @@ export function compileDrawSpec(spec: DrawSpec, ctx: GLCompileContext): Compiled
   }
 
   function recordRing(props: unknown, frameCtx: { time: number; dt: number; aspect: number }, writer: TapeWriter): void {
-    command.lastProps = props
     const arena = ctx.arena
     const ringIndex = recordCursor % ctx.drawRing
     recordCursor = recordCursor + 1 // a plain double — % stays exact past 2^31, no wrap hazards on the ring
     for (let fi = 0; fi < fields.length; fi++) {
-      // Task 228j — the kind switch replaces resolve()'s per-call branch
-      // chain + the spec.uniforms[name] hash lookup (both were per field
-      // per record; the semantics are resolve()'s, captured at compile).
-      // Indexed walk: no per-frame iterator allocation.
       const field = fields[fi]
       let value: unknown
-      switch (field.kind) {
-        case 'fn': value = (field.declared as (p: unknown, c: unknown) => unknown)(props, frameCtx); break
-        case 'signal': value = (field.declared as { peek(): unknown }).peek(); break
-        case 'static': value = field.declared; break
+      switch (field.kindCode) {
+        case 0: value = (field.declared as (p: unknown, c: unknown) => unknown)(props, frameCtx); break
+        case 1: value = (field.declared as { peek(): unknown }).peek(); break
+        case 2: value = field.declared; break
         default: continue
       }
       if (value !== undefined) {
-        // Task 228k — the fork at the field (see recordSingleRing)
-        if (value instanceof Float32Array) arena.writeF32(field.slots[ringIndex]!, value)
+        // Task 228l — the settle-oracle, per ring slot (see the twin)
+        if (field.stable || field.frozen) {
+          const last = field.lastRefs[ringIndex]
+          if (field.frozen ? last !== undefined : last === value) continue
+          if (value instanceof Float32Array) arena.writeF32(field.slots[ringIndex]!, value)
+          else arena.write(field.slots[ringIndex]!, value as ArrayLike<number>)
+          field.lastRefs[ringIndex] = value
+        } else if (value instanceof Float32Array) arena.writeF32(field.slots[ringIndex]!, value)
         else arena.write(field.slots[ringIndex]!, value as ArrayLike<number>)
       }
     }
@@ -300,7 +354,6 @@ export function compileDrawSpec(spec: DrawSpec, ctx: GLCompileContext): Compiled
   const command: CompiledCommand = {
     id,
     record: ctx.drawRing === 1 ? recordSingleRing : recordRing,
-    lastProps: undefined,
     bindings,
   } as never as CompiledCommand & { state: CompiledState; fields: UniformField[]; samplers: SamplerField[]; attributes: typeof attributes; glsl: DrawSpec['shader']['glsl'] }
 

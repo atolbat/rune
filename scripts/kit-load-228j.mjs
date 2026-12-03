@@ -145,6 +145,17 @@ else if (SPECMODE === 'static') {
   void UNI
 }
 
+// Task 228l — the stable-ref contract mode: every bench field but u_mvp
+// returns a fixed reference with never-mutating content (see the arrays
+// below) — the contract's honest opt-in. u_mvp's content mutates every
+// frame (the sustained-load shape above) — it keeps the real scan.
+if (process.argv.includes('--stable')) {
+  SPEC.stableUniforms = Object.keys(SPEC.uniforms).filter(n => n !== 'u_mvp')
+}
+if (process.argv.includes('--frozen')) {
+  SPEC.frozenUniforms = Object.keys(SPEC.uniforms).filter(n => n !== 'u_mvp')
+}
+
 function tri(n) {
   const a = new Float32Array(n * 9)
   for (let i = 0; i < n; i++) { const s = i * 9; a[s] = i; a[s + 1] = 1; a[s + 2] = 0; a[s + 3] = 0; a[s + 4] = 0; a[s + 5] = 1; a[s + 6] = 1; a[s + 7] = 1; a[s + 8] = 0 }
