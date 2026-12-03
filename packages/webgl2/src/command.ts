@@ -127,6 +127,14 @@ interface UniformField {
    *  ctx.drawRing; position 0 is the legacy slot — a drawRing of 1 keeps
    *  every shape byte-identical to the pre-227 frames). */
   readonly slots: UniformSlot[]
+  /** Task 228j — the RESOLVER KIND, decided at compile (resolve()'s branch
+   *  chain ran per field per record: K commands × F fields × 60fps of
+   *  typeof tests + a spec.uniforms[name] hash lookup). The declared value
+   *  is captured at compile — the spec is a declaration consumed by
+   *  compileDrawSpec, not a mutable runtime surface. 'none' = no declared
+   *  uniform (resolve() returned undefined → the write was skipped). */
+  readonly declared: unknown
+  readonly kind: 'fn' | 'signal' | 'static' | 'none'
 }
 
 interface SamplerField {
@@ -192,7 +200,16 @@ export function compileDrawSpec(spec: DrawSpec, ctx: GLCompileContext): Compiled
     // Task 227 — the ring: drawRing slots per field (1 = the legacy shape)
     const slots: UniformSlot[] = []
     for (let i = 0; i < ctx.drawRing; i++) slots.push(ctx.arena.alloc(info.size))
-    return { name: info.name, type: info.type, slots }
+    // Task 228j — the resolver kind at compile (the exact resolve() shape)
+    const declared = spec.uniforms?.[info.name]
+    const kind: UniformField['kind'] = declared === undefined
+      ? 'none'
+      : typeof declared === 'function'
+        ? 'fn'
+        : typeof declared === 'object' && declared !== null && 'peek' in declared
+          ? 'signal'
+          : 'static'
+    return { name: info.name, type: info.type, slots, declared, kind }
   }
 
   // Task 227 — the command's own cursor: a monotonic count mod the ring
@@ -209,8 +226,19 @@ export function compileDrawSpec(spec: DrawSpec, ctx: GLCompileContext): Compiled
     command.lastProps = props
     const ringIndex = recordCursor % ctx.drawRing
     recordCursor = recordCursor + 1 // a plain double — % stays exact past 2^31, no wrap hazards on the ring
-    for (const field of fields) {
-      const value = resolve(spec.uniforms?.[field.name], props, frameCtx)
+    for (let fi = 0; fi < fields.length; fi++) {
+      // Task 228j — the kind switch replaces resolve()'s per-call branch
+      // chain + the spec.uniforms[name] hash lookup (both were per field
+      // per record; the semantics are resolve()'s, captured at compile).
+      // Indexed walk: no per-frame iterator allocation.
+      const field = fields[fi]
+      let value: unknown
+      switch (field.kind) {
+        case 'fn': value = (field.declared as (p: unknown, c: unknown) => unknown)(props, frameCtx); break
+        case 'signal': value = (field.declared as { peek(): unknown }).peek(); break
+        case 'static': value = field.declared; break
+        default: continue
+      }
       if (value !== undefined) ctx.arena.write(field.slots[ringIndex]!, value as ArrayLike<number>)
     }
     const count = resolveNumber(spec.count, props, frameCtx)

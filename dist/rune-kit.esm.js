@@ -838,6 +838,47 @@ function createUniformArena(floats = 1 << 16) {
         buffer[slot.base] = next;
         changed = true;
       }
+    } else if (values instanceof Float32Array) {
+      const base = slot.base;
+      const n = slot.size;
+      let at = 0;
+      for (;at + 4 <= n; at += 4) {
+        let b = base + at;
+        let next = values[at];
+        let cur = buffer[b];
+        if (!(next !== next && cur !== cur) && next !== cur) {
+          buffer[b] = next;
+          changed = true;
+        }
+        next = values[at + 1];
+        cur = buffer[b + 1];
+        if (!(next !== next && cur !== cur) && next !== cur) {
+          buffer[b + 1] = next;
+          changed = true;
+        }
+        next = values[at + 2];
+        cur = buffer[b + 2];
+        if (!(next !== next && cur !== cur) && next !== cur) {
+          buffer[b + 2] = next;
+          changed = true;
+        }
+        next = values[at + 3];
+        cur = buffer[b + 3];
+        if (!(next !== next && cur !== cur) && next !== cur) {
+          buffer[b + 3] = next;
+          changed = true;
+        }
+      }
+      for (;at < n; at++) {
+        const next = values[at];
+        const cur = buffer[base + at];
+        if (next !== next && cur !== cur)
+          continue;
+        if (next !== cur) {
+          buffer[base + at] = next;
+          changed = true;
+        }
+      }
     } else {
       const first = values[0];
       if (first !== null && first !== undefined && typeof first === "object" && (Array.isArray(first) || ArrayBuffer.isView(first))) {

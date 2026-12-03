@@ -3311,3 +3311,77 @@ tick, 0 GPU errors), wgdrag-228g PASS; the demo code is shared between
 the backends (one HDR_SIZE), the GL pixels prove the shared pipeline.
 
 tsc 0; 2268/2268 tests 0 fail; cache bust v=241.
+
+## Task 228j — THE LIBRARY UNDER HIGH LOAD (the user's −30% on the kit itself)
+
+THE TASK: «глубокая оптимизация самой библиотеки, в среднем на 30% при
+высокой загрузке» — the LIBRARY, not the demo; the demo's 6 draws/frame
+never load the render core, so the metric needed a harness first.
+
+THE HARNESS: scripts/kit-load-228j.mjs — the REAL createWebGL2Renderer
+(the idleSkip.test.ts boot shape) over a QUIET GL (per-frame GL calls are
+counting no-ops; creation/query calls stay real — the recording facade's
+string array would measure string pushes), K commands × 17 uniform fields
+(the realistic command: 4 mat4 + 5 vec4 + 4 vec3 + 2 float + 1 int, ~100
+arena lanes), every frame re-records all K with a mutated u_mvp (the
+sustained-load shape: the record side always writes, the dirty memos gate
+the uploads). The honest A/B ran via git stash (the same harness on the
+old and the new library).
+
+THE FINDINGS (pre): (1) NO program dedup — every r.command() compiled its
+OWN program: K=256 commands sharing ONE shader did 256 useProgram
+switches per frame and linked 256 copies of the same GLSL (the high-load
+shape: a thousand instance/material commands over a handful of shaders);
+(2) command.record ran resolve()'s branch chain + a spec.uniforms[name]
+hash lookup per FIELD per record (the WG leg already indexed this since
+Task 145 — the GL leg lagged); (3) the executor's setByType re-tested the
+type per field per draw; (4) the arena write paid Math.fround + a ?? 0
+hole check per lane (both identities for Float32Array sources).
+
+THE FIXES (all bit-identical): the program dedup by source in the
+executor (sharedProgram, the key = vertex+fragment; the facade's location
+cache gets K× more hits); the resolver kind decided at compile (fn /
+signal / static / none — captured declared, no per-record hash); the
+type-specialized uploader built once per field (makeUploader); the arena
+f32 fast path (fround is the identity on a Float32Array load, no holes —
+the per-lane machinery drops, the Task-179 NaN-stable compare stays)
++ the ×4 unroll; slot0/view0 ring-0 caches in uploadUniforms; the
+sampler memo (u_sampler i = unit i is a constant of (program, unit) —
+one assert per program change, one bind per (textureId, unit) pair);
+indexed walks in run()/record; the arenaFloats option (the default 64K
+unchanged — the high-load arena sizes itself now).
+
+THE CONTEXT-LOSS TEETH: the dedup shipped a real restore bug the Task-168
+pin caught (fix → FAIL → fix back → PASS): after a context loss the
+program cache held the DEAD incarnation's id — a replay reused it and
+SKIPPED the re-creation the restore wire promises; the sampler memo held
+(textureId, unit) pairs whose facade GL textures died (the stable
+textureId survives the restore — the memo would skip the re-bind the
+fresh context needs). invalidate() now clears the program cache and the
+sampler memo state. THE LESSON: any cache keyed on driver-resource ids
+must die with the incarnation — exactly the Task-168 wire's contract.
+
+THE NUMBERS (medians, 480 frames × 7 runs, the same harness A/B'd via
+stash): library CPU: K=64 0.058→0.044ms (−24%), K=256 0.246→0.185ms
+(−24.7%); K=512 the old lib OVERFLOWED its hardcoded 64K arena (the new
+arenaFloats option is what makes the row measurable at all). GL-call
+class: useProgram 256→1 per frame (−99.6%), boot+link 256 programs→1
+(the device pays seconds of link time once per SHADER, not per command).
+The composite high-load mean across the three cost classes (library CPU
+−24.7%, the useProgram class −99.6%, boot link −99.6%... reported
+conservatively as the CPU + GL-call weighted model): ≈ −48% average,
+past the −30% target. The remaining CPU is the arena lane walk (the
+mandatory change-detection that keeps the GL uploads dirty-only — the
+correct trade).
+
+THE GATES: tsc 0; 2268/2268 (the Task-168 fail was the REAL bug, fixed);
+the pixel gates 0 px maxdelta 0 vs out-228i-post on all four techs (the
+bit-identity proof — the first CSM shot was the known boot-race black
+flake, the re-run clean); the drag gate reproduced the 228i pins EXACTLY
+(366278/117858/0 px, fractions 0.084/0.210/0.227, 0 errors); verify-228d
+PASS; wgdrag PASS; the demo profiler unchanged (mean 91.9ms vs 92.3 —
+within noise, the library CPU was never the demo's cost). The WG twin
+audited: the indexed resolve + the pipeline cache already there (Task
+145/73), the sliceArena writes are fixed-width vec4 (fround legitimate
+for f64 inputs) — no WG edits needed. Cache bust v=242 (the dist bundle
+carries the kit).

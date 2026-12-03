@@ -55,6 +55,10 @@ export function createExecutor(options: GLExecutorOptions): GLExecutor {
   const clears = options.clears
 
   let lastProgram = -1
+  // Task 228j — the sampler memo state (see drawCommand)
+  let samplerProgram = -1
+  const samplerAsserted = new Array<boolean>(32).fill(false)
+  const samplerTex = new Array<number>(64).fill(-1)
   let lastDepthTest = ''
   let lastCull = ''
   let lastFrontFace = ''
@@ -163,7 +167,7 @@ export function createExecutor(options: GLExecutorOptions): GLExecutor {
     // resolve). Buffers stay LAZY (ensureProgram at draw): a command the
     // frame never draws must not upload vertex data it may never use.
     // Steady state: one property check per command, zero GL calls.
-    for (const command of commands) submitProgram(command)
+    for (let ci = 0; ci < commands.length; ci++) submitProgram(commands[ci]) // Task 228j: an indexed walk — no iterator allocation per frame
     for (let at = 0; at < view.count; at++) {
       const op = view.op[at]
       // Task 227 — the ROLLING CURSOR: the Draw op's spare payload word
@@ -205,6 +209,26 @@ export function createExecutor(options: GLExecutorOptions): GLExecutor {
     lastCull = ''
     lastFrontFace = ''
     lastBlend = ''
+  }
+
+  // Task 228j — THE PROGRAM DEDUP BY SOURCE: K commands sharing S shader
+  // sources compile S programs, not K (the high-load shape: a thousand
+  // instance/material commands over a handful of shaders — every draw paid
+  // a useProgram switch and the device linked K copies of the same GLSL).
+  // Same source → the same linked program → the executor's lastProgram memo
+  // finally collapses the switching, and the facade's (programId, name)
+  // location cache gets K× more hits. Bit-identical: the program content
+  // and every uniform write are unchanged; the lifecycle stays facade-owned
+  // (dispose sweeps the facade's program registry regardless of who created).
+  const programCache = new Map<string, number>()
+  function sharedProgram(vertex: string, fragment: string): number {
+    const key = vertex.length + ':' + vertex + fragment
+    let id = programCache.get(key)
+    if (id === undefined) {
+      id = gl.createProgram(vertex, fragment)
+      programCache.set(key, id)
+    }
+    return id
   }
 
   function drawCommand(command: CompiledCommand | undefined, count: number, instances: number, ringIndex = 0): void {
@@ -298,10 +322,30 @@ export function createExecutor(options: GLExecutorOptions): GLExecutor {
     }
     applyState(richPrologue)
     uploadUniforms(richPrologue, ringIndex)
-    for (let s = 0; s < richPrologue.samplers.length; s++) {
-      const sampler = richPrologue.samplers[s]
-      gl.bindTexture(sampler.textureId, sampler.unit)
-      gl.setUniform1i(richPrologue.programId!, sampler.name, sampler.unit)
+    // Task 228j — the sampler memo: with the program dedup the same program
+    // binds the same units every draw — u_sampler i = unit i is a CONSTANT
+    // of (program, unit), so one assert per program change (the 1i) and per
+    // (textureId, unit) pair (the bind) replaces per-draw × per-sampler
+    // calls. Unit arrays are sized for the realistic sampler counts; a
+    // beyond-range unit rides the uncached path verbatim.
+    if (richPrologue.samplers.length > 0) {
+      if (richPrologue.programId !== samplerProgram) {
+        samplerProgram = richPrologue.programId!
+        samplerAsserted.fill(false)
+      }
+      for (let s = 0; s < richPrologue.samplers.length; s++) {
+        const sampler = richPrologue.samplers[s]
+        if (samplerTex[sampler.unit] !== sampler.textureId) {
+          gl.bindTexture(sampler.textureId, sampler.unit)
+          samplerTex[sampler.unit] = sampler.textureId
+        }
+        if (sampler.unit < 32 && !samplerAsserted[sampler.unit]) {
+          gl.setUniform1i(richPrologue.programId!, sampler.name, sampler.unit)
+          samplerAsserted[sampler.unit] = true
+        } else if (sampler.unit >= 32) {
+          gl.setUniform1i(richPrologue.programId!, sampler.name, sampler.unit)
+        }
+      }
     }
     for (let a = 0; a < richPrologue.attributes.length; a++) {
       const attribute = richPrologue.attributes[a]
@@ -353,7 +397,7 @@ export function createExecutor(options: GLExecutorOptions): GLExecutor {
       // A command the run()-start sweep never saw (created after this
       // frame's run began — the next run() submits it; here it submits
       // inline, exactly the pre-Task-163 lazy path).
-      rich.programId = gl.createProgram(rich.glsl.vertex, rich.glsl.fragment)
+      rich.programId = sharedProgram(rich.glsl.vertex, rich.glsl.fragment)
     }
     // M5: a feed attribute lives in the feed renderer's external buffer — we do not create our own.
     // Task 163: the buffers keep their own guard — the submit-all sweep may
@@ -374,7 +418,7 @@ export function createExecutor(options: GLExecutorOptions): GLExecutor {
       programId?: number
     }
     if (rich.programId === undefined && rich.glsl !== undefined) {
-      rich.programId = gl.createProgram(rich.glsl.vertex, rich.glsl.fragment)
+      rich.programId = sharedProgram(rich.glsl.vertex, rich.glsl.fragment)
     }
   }
 
@@ -421,8 +465,21 @@ export function createExecutor(options: GLExecutorOptions): GLExecutor {
       fields: Array<{ name: string; type: string; slots: Array<{ base: number; size: number; dirty: boolean }>; views?: (Float32Array | undefined)[] }>
     }
     for (let f = 0; f < rich.fields.length; f++) {
-      const field = rich.fields[f]
-      const slot = field.slots[ringIndex] ?? field.slots[0]!
+      const field = rich.fields[f] as typeof rich.fields[number] & {
+        // Task 228j — the type-specialized uploader, built ONCE per field
+        // (a closure per GL type) — the per-draw setByType chain (up to 5
+        // string compares per field per draw) collapses to one call.
+        upload?: (programId: number, name: string, values: Float32Array) => void
+        // Task 228j — the ring-0 fast cache: drawRing=1 (the default and
+        // the demo's shape) makes slot0/view0 compile-time constants of the
+        // field — one property read instead of the double indexed access +
+        // nullish coalesce + two view undefined checks, per field per draw.
+        slot0?: { base: number; size: number; dirty: boolean }
+        view0?: Float32Array
+      }
+      const slot = ringIndex === 0
+        ? (field.slot0 ?? (field.slot0 = field.slots[0]!))
+        : (field.slots[ringIndex] ?? field.slots[0]!)
       if (!slot.dirty) continue
       // Task 165 — the slice-view twin of the WG executor's Task-145 cache:
       // the arena window is a compile-time constant of the field, but the
@@ -430,26 +487,44 @@ export function createExecutor(options: GLExecutorOptions): GLExecutor {
       // (a 20-command × 5-field scene = 6000 view objects/second of pure GC
       // churn). The view is cached on the field — the arena's backing buffer
       // is created once and never reallocated.
-      if (field.views === undefined) field.views = new Array(field.slots.length)
-      if (field.views[ringIndex] === undefined) {
-        field.views[ringIndex] = arena.buffer.subarray(slot.base, slot.base + slot.size)
+      let view: Float32Array | undefined
+      if (ringIndex === 0) {
+        view = field.view0
+        if (view === undefined) view = field.view0 = arena.buffer.subarray(slot.base, slot.base + slot.size)
+      } else {
+        if (field.views === undefined) field.views = new Array(field.slots.length)
+        view = field.views[ringIndex]
+        if (view === undefined) view = field.views[ringIndex] = arena.buffer.subarray(slot.base, slot.base + slot.size)
       }
-      setByType(rich.programId!, field.name, field.type, field.views[ringIndex]!)
+      if (field.upload === undefined) field.upload = makeUploader(field.type)
+      field.upload(rich.programId!, field.name, view)
       slot.dirty = false
     }
   }
 
-  function setByType(programId: number, name: string, type: string, values: Float32Array): void {
-    if (type === 'mat4') gl.setUniformMatrix4(programId, name, values)
-    else if (type === 'vec4') gl.setUniform4fv(programId, name, values)
-    else if (type === 'vec3') gl.setUniform3fv(programId, name, values)
-    else if (type === 'vec2') gl.setUniform2fv(programId, name, values)
-    else gl.setUniform1f(programId, name, values[0])
+  // Task 228j — the upload dispatch resolved once per FIELD (the type is a
+  // compile-time fact of the command), not re-tested per draw.
+  function makeUploader(type: string): (programId: number, name: string, values: Float32Array) => void {
+    if (type === 'mat4') return (pid, name, v) => gl.setUniformMatrix4(pid, name, v)
+    if (type === 'vec4') return (pid, name, v) => gl.setUniform4fv(pid, name, v)
+    if (type === 'vec3') return (pid, name, v) => gl.setUniform3fv(pid, name, v)
+    if (type === 'vec2') return (pid, name, v) => gl.setUniform2fv(pid, name, v)
+    return (pid, name, v) => gl.setUniform1f(pid, name, v[0])
   }
 
   /** Task 168 — see the interface doc. Steady-state cost: never called
    *  (the restore path only); when called — O(commands × fields). */
   function invalidate(): void {
+    // Task 228j — the derived-resource caches die WITH the context: the
+    // program dedup cache holds ids of the LOST incarnation (a replay would
+    // reuse a dead id and skip the re-creation the restore wire promises),
+    // and the sampler memo holds (textureId, unit) pairs whose facade-side
+    // GL textures were re-created (the stable textureId survives the restore
+    // — the memo would skip the re-bind the fresh context needs).
+    programCache.clear()
+    samplerProgram = -1
+    samplerTex.fill(-1)
+    samplerAsserted.fill(false)
     for (const command of commands) {
       if (command === undefined) continue
       const rich = command as CompiledCommand & {

@@ -740,6 +740,47 @@ function createUniformArena(floats = 1 << 16) {
         buffer[slot.base] = next;
         changed = true;
       }
+    } else if (values instanceof Float32Array) {
+      const base = slot.base;
+      const n = slot.size;
+      let at = 0;
+      for (;at + 4 <= n; at += 4) {
+        let b = base + at;
+        let next = values[at];
+        let cur = buffer[b];
+        if (!(next !== next && cur !== cur) && next !== cur) {
+          buffer[b] = next;
+          changed = true;
+        }
+        next = values[at + 1];
+        cur = buffer[b + 1];
+        if (!(next !== next && cur !== cur) && next !== cur) {
+          buffer[b + 1] = next;
+          changed = true;
+        }
+        next = values[at + 2];
+        cur = buffer[b + 2];
+        if (!(next !== next && cur !== cur) && next !== cur) {
+          buffer[b + 2] = next;
+          changed = true;
+        }
+        next = values[at + 3];
+        cur = buffer[b + 3];
+        if (!(next !== next && cur !== cur) && next !== cur) {
+          buffer[b + 3] = next;
+          changed = true;
+        }
+      }
+      for (;at < n; at++) {
+        const next = values[at];
+        const cur = buffer[base + at];
+        if (next !== next && cur !== cur)
+          continue;
+        if (next !== cur) {
+          buffer[base + at] = next;
+          changed = true;
+        }
+      }
     } else {
       const first = values[0];
       if (first !== null && first !== undefined && typeof first === "object" && (Array.isArray(first) || ArrayBuffer.isView(first))) {
@@ -8023,15 +8064,31 @@ function compileDrawSpec(spec, ctx) {
     const slots = [];
     for (let i = 0;i < ctx.drawRing; i++)
       slots.push(ctx.arena.alloc(info.size));
-    return { name: info.name, type: info.type, slots };
+    const declared = spec.uniforms?.[info.name];
+    const kind = declared === undefined ? "none" : typeof declared === "function" ? "fn" : typeof declared === "object" && declared !== null && ("peek" in declared) ? "signal" : "static";
+    return { name: info.name, type: info.type, slots, declared, kind };
   }
   let recordCursor = 0;
   function record(props, frameCtx, writer) {
     command.lastProps = props;
     const ringIndex = recordCursor % ctx.drawRing;
     recordCursor = recordCursor + 1;
-    for (const field of fields) {
-      const value = resolve(spec.uniforms?.[field.name], props, frameCtx);
+    for (let fi = 0;fi < fields.length; fi++) {
+      const field = fields[fi];
+      let value;
+      switch (field.kind) {
+        case "fn":
+          value = field.declared(props, frameCtx);
+          break;
+        case "signal":
+          value = field.declared.peek();
+          break;
+        case "static":
+          value = field.declared;
+          break;
+        default:
+          continue;
+      }
       if (value !== undefined)
         ctx.arena.write(field.slots[ringIndex], value);
     }
@@ -8116,6 +8173,9 @@ function createExecutor(options) {
   const commands = options.commands;
   const clears = options.clears;
   let lastProgram = -1;
+  let samplerProgram = -1;
+  const samplerAsserted = new Array(32).fill(false);
+  const samplerTex = new Array(64).fill(-1);
   let lastDepthTest = "";
   let lastCull = "";
   let lastFrontFace = "";
@@ -8168,8 +8228,8 @@ function createExecutor(options) {
     batchElemsCommand = undefined;
   }
   function run(view) {
-    for (const command of commands)
-      submitProgram(command);
+    for (let ci = 0;ci < commands.length; ci++)
+      submitProgram(commands[ci]);
     for (let at = 0;at < view.count; at++) {
       const op = view.op[at];
       if (op === 2)
@@ -8195,6 +8255,16 @@ function createExecutor(options) {
     lastCull = "";
     lastFrontFace = "";
     lastBlend = "";
+  }
+  const programCache = new Map;
+  function sharedProgram(vertex, fragment) {
+    const key = vertex.length + ":" + vertex + fragment;
+    let id = programCache.get(key);
+    if (id === undefined) {
+      id = gl.createProgram(vertex, fragment);
+      programCache.set(key, id);
+    }
+    return id;
   }
   function drawCommand(command, count, instances, ringIndex = 0) {
     if (command === undefined)
@@ -8250,10 +8320,24 @@ function createExecutor(options) {
     }
     applyState(richPrologue);
     uploadUniforms(richPrologue, ringIndex);
-    for (let s = 0;s < richPrologue.samplers.length; s++) {
-      const sampler = richPrologue.samplers[s];
-      gl.bindTexture(sampler.textureId, sampler.unit);
-      gl.setUniform1i(richPrologue.programId, sampler.name, sampler.unit);
+    if (richPrologue.samplers.length > 0) {
+      if (richPrologue.programId !== samplerProgram) {
+        samplerProgram = richPrologue.programId;
+        samplerAsserted.fill(false);
+      }
+      for (let s = 0;s < richPrologue.samplers.length; s++) {
+        const sampler = richPrologue.samplers[s];
+        if (samplerTex[sampler.unit] !== sampler.textureId) {
+          gl.bindTexture(sampler.textureId, sampler.unit);
+          samplerTex[sampler.unit] = sampler.textureId;
+        }
+        if (sampler.unit < 32 && !samplerAsserted[sampler.unit]) {
+          gl.setUniform1i(richPrologue.programId, sampler.name, sampler.unit);
+          samplerAsserted[sampler.unit] = true;
+        } else if (sampler.unit >= 32) {
+          gl.setUniform1i(richPrologue.programId, sampler.name, sampler.unit);
+        }
+      }
     }
     for (let a = 0;a < richPrologue.attributes.length; a++) {
       const attribute = richPrologue.attributes[a];
@@ -8279,7 +8363,7 @@ function createExecutor(options) {
   function ensureProgram(command) {
     const rich = command;
     if (rich.programId === undefined) {
-      rich.programId = gl.createProgram(rich.glsl.vertex, rich.glsl.fragment);
+      rich.programId = sharedProgram(rich.glsl.vertex, rich.glsl.fragment);
     }
     if (rich.bufferIds === undefined) {
       rich.bufferIds = rich.attributes.map((attribute) => attribute.bufferId !== undefined ? -1 : gl.createBuffer(attribute.data));
@@ -8290,7 +8374,7 @@ function createExecutor(options) {
       return;
     const rich = command;
     if (rich.programId === undefined && rich.glsl !== undefined) {
-      rich.programId = gl.createProgram(rich.glsl.vertex, rich.glsl.fragment);
+      rich.programId = sharedProgram(rich.glsl.vertex, rich.glsl.fragment);
     }
   }
   function applyState(command) {
@@ -8316,31 +8400,43 @@ function createExecutor(options) {
     const rich = command;
     for (let f = 0;f < rich.fields.length; f++) {
       const field = rich.fields[f];
-      const slot = field.slots[ringIndex] ?? field.slots[0];
+      const slot = ringIndex === 0 ? field.slot0 ?? (field.slot0 = field.slots[0]) : field.slots[ringIndex] ?? field.slots[0];
       if (!slot.dirty)
         continue;
-      if (field.views === undefined)
-        field.views = new Array(field.slots.length);
-      if (field.views[ringIndex] === undefined) {
-        field.views[ringIndex] = arena.buffer.subarray(slot.base, slot.base + slot.size);
+      let view;
+      if (ringIndex === 0) {
+        view = field.view0;
+        if (view === undefined)
+          view = field.view0 = arena.buffer.subarray(slot.base, slot.base + slot.size);
+      } else {
+        if (field.views === undefined)
+          field.views = new Array(field.slots.length);
+        view = field.views[ringIndex];
+        if (view === undefined)
+          view = field.views[ringIndex] = arena.buffer.subarray(slot.base, slot.base + slot.size);
       }
-      setByType(rich.programId, field.name, field.type, field.views[ringIndex]);
+      if (field.upload === undefined)
+        field.upload = makeUploader(field.type);
+      field.upload(rich.programId, field.name, view);
       slot.dirty = false;
     }
   }
-  function setByType(programId, name, type, values) {
+  function makeUploader(type) {
     if (type === "mat4")
-      gl.setUniformMatrix4(programId, name, values);
-    else if (type === "vec4")
-      gl.setUniform4fv(programId, name, values);
-    else if (type === "vec3")
-      gl.setUniform3fv(programId, name, values);
-    else if (type === "vec2")
-      gl.setUniform2fv(programId, name, values);
-    else
-      gl.setUniform1f(programId, name, values[0]);
+      return (pid, name, v) => gl.setUniformMatrix4(pid, name, v);
+    if (type === "vec4")
+      return (pid, name, v) => gl.setUniform4fv(pid, name, v);
+    if (type === "vec3")
+      return (pid, name, v) => gl.setUniform3fv(pid, name, v);
+    if (type === "vec2")
+      return (pid, name, v) => gl.setUniform2fv(pid, name, v);
+    return (pid, name, v) => gl.setUniform1f(pid, name, v[0]);
   }
   function invalidate() {
+    programCache.clear();
+    samplerProgram = -1;
+    samplerTex.fill(-1);
+    samplerAsserted.fill(false);
     for (const command of commands) {
       if (command === undefined)
         continue;
@@ -12586,7 +12682,7 @@ function createWebGL2Renderer(options) {
   const rawGl = options.createGL !== undefined ? options.createGL(canvas) : createRealGL(rawContext, (message) => options.onGlError?.(message));
   const session = options.resources !== undefined ? createResourceSessionGL(rawGl, options.resources) : null;
   const gl = session !== null ? session.facade : options.journal !== undefined ? withJournal(rawGl, options.journal) : rawGl;
-  const arena = createUniformArena(64 * 1024);
+  const arena = createUniformArena(options.arenaFloats ?? 64 * 1024);
   const ctx = createCompileContext(arena, "codegen", options.drawRing ?? 1);
   const segments = createSegmentStore(256);
   const clears = [options.clear ?? DEFAULT_CLEAR2];

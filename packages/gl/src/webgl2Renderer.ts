@@ -367,6 +367,10 @@ export interface WebGL2RendererOptions {
    *  spare payload word carries the ring index; the executor uploads the
    *  slot the record wrote. See WebGpuRendererOptions.drawRing. */
   readonly drawRing?: number
+  /** Task 228j — the uniform arena's float budget (default 64K floats —
+   *  unchanged). A high-load app (hundreds of commands × ~20 fields × the
+   *  ring depth) overflows the default at compile; the option sizes it. */
+  readonly arenaFloats?: number
 }
 
 const DEFAULT_CLEAR = { color: [0.07, 0.08, 0.11, 1] as const, depth: 1 }
@@ -407,7 +411,7 @@ export function createWebGL2Renderer(options: WebGL2RendererOptions): WebGL2Rend
     ? session.facade
     : (options.journal !== undefined ? withJournal(rawGl, options.journal) : rawGl)
 
-  const arena = createUniformArena(64 * 1024)
+  const arena = createUniformArena(options.arenaFloats ?? 64 * 1024)
   const ctx = createCompileContext(arena, 'codegen', options.drawRing ?? 1)
   const segments = createSegmentStore(256)
   const clears = [options.clear ?? DEFAULT_CLEAR]

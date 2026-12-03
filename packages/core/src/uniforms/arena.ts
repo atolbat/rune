@@ -183,6 +183,39 @@ export function createUniformArena(floats: number = 1 << 16): UniformArena {
         buffer[slot.base] = next
         changed = true
       }
+    } else if (values instanceof Float32Array) {
+      // Task 228j — THE F32 FAST PATH: a Float32Array load is already
+      // float32-rounded (fround is the identity on it), a TypedArray has no
+      // holes (the ?? 0 never fires) and its elements are numbers (the
+      // row-contract prologue cannot fire) — the per-lane machinery drops,
+      // the Task-179 NaN-stable compare stays. Bit-identical to the generic
+      // path for f32 sources (the demo's and the tests' dominant input).
+      // Unrolled ×4: the lanes walk is the record path's dominant cost at
+      // high load (a mat4 field = 16 lane iterations → 4).
+      const base = slot.base
+      const n = slot.size
+      let at = 0
+      for (; at + 4 <= n; at += 4) {
+        let b = base + at
+        let next = values[at]
+        let cur = buffer[b]
+        if (!(next !== next && cur !== cur) && next !== cur) { buffer[b] = next; changed = true }
+        next = values[at + 1]; cur = buffer[b + 1]
+        if (!(next !== next && cur !== cur) && next !== cur) { buffer[b + 1] = next; changed = true }
+        next = values[at + 2]; cur = buffer[b + 2]
+        if (!(next !== next && cur !== cur) && next !== cur) { buffer[b + 2] = next; changed = true }
+        next = values[at + 3]; cur = buffer[b + 3]
+        if (!(next !== next && cur !== cur) && next !== cur) { buffer[b + 3] = next; changed = true }
+      }
+      for (; at < n; at++) {
+        const next = values[at]
+        const cur = buffer[base + at]
+        if (next !== next && cur !== cur) continue
+        if (next !== cur) {
+          buffer[base + at] = next
+          changed = true
+        }
+      }
     } else {
       // Task 185 — THE NESTED CONTRACT: rows flatten row-major (see the
       // module doc). The check costs one load + two cheap tests on the
