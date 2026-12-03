@@ -291,6 +291,11 @@ export interface GPUFacade {
    *  every orchestrator re-attach. */
   deleteCompute(computeId: number): void
   bindTexture(textureId: number): void
+  /** Task 228p — the per-command texture bind: the executor passes the
+   *  command's OWN static ids array (the compiler's array) — ONE call per
+   *  draw; the bind loop lives inside, the flush's ring memo still gates
+   *  the driver calls. */
+  bindCommandTextures(textureIds: readonly number[]): void
   beginPass(clearIndex: number): void
   draw(count: number, instances: number): void
   /** Task 180 — THE INDEX TIER: binds the index source for the pass's

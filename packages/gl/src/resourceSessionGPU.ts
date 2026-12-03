@@ -184,6 +184,7 @@ export function createResourceSessionGPU(raw: GPUFacade, journal: ResourceJourna
     createCompute: (wgsl, uniformBytes, bufferIds) => raw.createCompute(wgsl, uniformBytes, bufferIds),
     runCompute: (computeId, entry, uniformData, workgroups) => raw.runCompute(computeId, entry, uniformData, workgroups),
     deleteCompute: computeId => raw.deleteCompute(computeId),
+    bindCommandTextures: textureIds => raw.bindCommandTextures(textureIds),
     bindTexture: textureOrViewId => {
       touchTexOrView(textureOrViewId)
       raw.bindTexture(rawTexOrView(textureOrViewId))

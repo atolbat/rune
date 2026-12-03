@@ -342,9 +342,12 @@ export function compileWgslSpec(spec: WgpuDrawSpec, ctx: WgpuCompileContext): Wg
         // ?? 0 rule (missing lanes read 0 — no stale lanes, no NaNs)
         const lanes = field.size >> 2
         const n = value.length < lanes ? value.length : lanes
+        // Task 228p — the POINTER WALK: b increments instead of a base+at
+        // address recompute per lane (the hottest function's innermost op —
+        // the profile's 33% self-time lives here).
         let at = 0
-        for (; at + 4 <= n; at += 4) {
-          const b = base + at
+        let b = base
+        for (; at + 4 <= n; at += 4, b += 4) {
           let next = value[at], cur = floats[b]
           if (next !== cur && !(next !== next && cur !== cur)) { floats[b] = next; changed = true }
           next = value[at + 1]; cur = floats[b + 1]
@@ -354,25 +357,24 @@ export function compileWgslSpec(spec: WgpuDrawSpec, ctx: WgpuCompileContext): Wg
           next = value[at + 3]; cur = floats[b + 3]
           if (next !== cur && !(next !== next && cur !== cur)) { floats[b + 3] = next; changed = true }
         }
-        for (; at < n; at++) {
-          const b = base + at
+        for (; at < n; at++, b++) {
           const next = value[at], cur = floats[b]
           if (next !== cur && !(next !== next && cur !== cur)) { floats[b] = next; changed = true }
         }
-        for (; at < lanes; at++) {
-          const b = base + at
+        for (; at < lanes; at++, b++) {
           if (floats[b] !== 0) { floats[b] = 0; changed = true }
         }
       } else if (typeof value === 'number') {
         // the scalar: lane 0 = the value, the rest 0 — the fround compare
         // stays (a raw JS number is NOT float32-rounded)
         const lanes = field.size >> 2
+        const f0 = Math.fround(value)
         for (let at = 0; at < lanes; at++) {
-          const next = at === 0 ? value : 0
+          const next = at === 0 ? f0 : 0
           const b = base + at
           const cur = floats[b]
           if (next !== next && cur !== cur) continue
-          if (Math.fround(next) !== cur) { floats[b] = next; changed = true }
+          if (next !== cur) { floats[b] = next; changed = true }
         }
       } else {
         // the generic ArrayLike path — the ?? holes rule, the fround

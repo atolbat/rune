@@ -3667,3 +3667,47 @@ on all four techs vs the 228i baseline (the csm row flaked ONCE — a
 SwiftShader context loss at boot on the UNCHANGED dist, recovered after a
 cooldown: darkFrac 0.99 → 0.084, a flake, not a diff); the drag gate EXACT
 pins; verify-228d PASS; WGDRAG PASS. v=247.
+
+## Task 228p — ROUND SEVEN: the per-frame hot path — «пройтись по горячим операциям на кадр»
+
+THE TASK: «это не все — пройдись по таким на кадр, то есть горячим операциям
+на каждом кадре». THE TOOL: the CPU profile over the 228o scene bench
+(record 32.7% · flushTextureBindGroup 9.1% · drawCommand 7.8% · the upload
+drain ~6% — the sort alone 1.9%).
+
+THE FIXES:
+• THE UPLOAD DRAIN'S SORT — an O(n) ascending verify replaces the O(n log n)
+  sort when the mark order is already the offset order (the tape's record
+  order follows the compile order — the arena's slices ascend with command
+  id): the animated steady state re-marks the SAME ascending sequence every
+  frame → the sort is GONE from the hot frame (executor.ts).
+• THE EXECUTOR'S TEXTURE BIND — one facade call per draw
+  (bindCommandTextures(command.textureIds)) instead of a per-id bindTexture
+  loop in the executor; the bind loop lives in the facade. The recorder
+  double expands it back into per-id entries (the order contracts —
+  pipeline → bindTexture → draw — keep their journal shape).
+• THE RECORD FORK'S POINTER WALK — the hottest function's innermost address
+  recompute (base+at per lane) is an incrementing pointer now; the scalar
+  path hoists the fround out of the lane loop (a pre-rounded compare —
+  exact float32, the semantics unchanged).
+• THE HONEST NEGATIVE RESULT — a per-command texture-group memo (a reference
+  compare on the compiler's static ids array) was built, measured, and
+  REMOVED: the Task-228o flush ring already answers any texture-set repeat
+  within 4 draws (the transparent alternation included), and on the churn
+  pattern the memo's miss path paid the ring scan AND the memo bookkeeping —
+  the amplified A/B (--tr 512: 512 alternating transparent draws) read
+  consistently slower with the memo. The ring is the right structure; the
+  memo was redundant. (The A/B lesson is IN the code comment.)
+
+THE NUMBERS (the honest read): the mock device's noise floor (~20-30µs per
+frame median) exceeds every remaining micro-win — the structural reductions
+are real (fewer JS ops per draw, the sort eliminated in the steady state,
+one call per draw) but the A/B medians read as parity within noise at both
+scene sizes. The per-frame call STREAM is byte-identical pre/post
+(passes=6 · setPipeline=9 · setBindGroup=521 · draw=452 at the default
+scene) — the semantics untouched.
+
+THE GATES: tsc 0; 2275 tests 0 fail (two journal-order tests caught the
+recorder expansion first — fixed by expanding, not stubbing); WGDRAG PASS;
+VERIFY-228D PASS; the pixel gates 0 px on all four techs vs the 228o
+baseline. The load bench (K=512) unchanged. v=248.

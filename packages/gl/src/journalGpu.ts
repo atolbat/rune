@@ -131,6 +131,7 @@ export function withJournalGpu(gpu: GPUFacade, journal: Journal): GPUFacade {
     runCompute: (computeId, entry, uniformData, workgroups) => gpu.runCompute(computeId, entry, uniformData, workgroups),
     deleteCompute: computeId => gpu.deleteCompute(computeId),
     bindTexture: textureOrViewId => gpu.bindTexture(textureOrViewId),
+    bindCommandTextures: textureIds => gpu.bindCommandTextures(textureIds),
     beginPass: clearIndex => gpu.beginPass(clearIndex),
     draw: (count, instances) => gpu.draw(count, instances),
     // Task 180 — the index tier (frame ops, not journaled/sessioned).

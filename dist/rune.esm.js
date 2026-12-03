@@ -13829,8 +13829,8 @@ function compileWgslSpec(spec, ctx) {
         const lanes = field.size >> 2;
         const n = value.length < lanes ? value.length : lanes;
         let at = 0;
-        for (;at + 4 <= n; at += 4) {
-          const b = base + at;
+        let b = base;
+        for (;at + 4 <= n; at += 4, b += 4) {
           let next = value[at], cur = floats[b];
           if (next !== cur && !(next !== next && cur !== cur)) {
             floats[b] = next;
@@ -13855,16 +13855,14 @@ function compileWgslSpec(spec, ctx) {
             changed = true;
           }
         }
-        for (;at < n; at++) {
-          const b = base + at;
+        for (;at < n; at++, b++) {
           const next = value[at], cur = floats[b];
           if (next !== cur && !(next !== next && cur !== cur)) {
             floats[b] = next;
             changed = true;
           }
         }
-        for (;at < lanes; at++) {
-          const b = base + at;
+        for (;at < lanes; at++, b++) {
           if (floats[b] !== 0) {
             floats[b] = 0;
             changed = true;
@@ -13872,13 +13870,14 @@ function compileWgslSpec(spec, ctx) {
         }
       } else if (typeof value === "number") {
         const lanes = field.size >> 2;
+        const f0 = Math.fround(value);
         for (let at = 0;at < lanes; at++) {
-          const next = at === 0 ? value : 0;
+          const next = at === 0 ? f0 : 0;
           const b = base + at;
           const cur = floats[b];
           if (next !== next && cur !== cur)
             continue;
-          if (Math.fround(next) !== cur) {
+          if (next !== cur) {
             floats[b] = next;
             changed = true;
           }
@@ -14287,8 +14286,20 @@ function createGpuExecutor(options) {
     }
     if (dirty.length === 0)
       return;
-    if (dirty.length > 1)
-      dirty.sort(bySliceOffset);
+    if (dirty.length > 1) {
+      let sorted = true;
+      let last = dirty[0].sliceOffset;
+      for (let di = 1;di < dirty.length; di++) {
+        const off = dirty[di].sliceOffset;
+        if (off < last) {
+          sorted = false;
+          break;
+        }
+        last = off;
+      }
+      if (!sorted)
+        dirty.sort(bySliceOffset);
+    }
     let from = 0;
     let to = 0;
     let window2 = 0;
@@ -14448,9 +14459,7 @@ function createGpuExecutor(options) {
       else
         gpu.bindVertexBuffer(slot, attribute.data, attribute.size);
     }
-    const textureIds = command.textureIds;
-    for (let t = 0;t < textureIds.length; t++)
-      gpu.bindTexture(textureIds[t]);
+    gpu.bindCommandTextures(command.textureIds);
     const indices = command.indices;
     if (indices !== undefined) {
       gpu.bindIndexBuffer(indices.data);
@@ -15322,6 +15331,12 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
   const FLUSH_MEMO_SLOTS = 4;
   const flushMemoRing = new Array(FLUSH_MEMO_SLOTS).fill(null);
   let flushMemoCursor = 0;
+  function bindCommandTextures(textureIds) {
+    if (textureIds.length === 0)
+      return;
+    for (let t = 0;t < textureIds.length; t++)
+      bindTexture(textureIds[t]);
+  }
   function flushTextureBindGroup() {
     if (pendingTextureIds.length === 0)
       return;
@@ -16383,6 +16398,7 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
     bindExternalVertexBuffer,
     bindStorageBuffer,
     bindTexture,
+    bindCommandTextures,
     beginPass,
     draw,
     ...hasDrawIndirectCount ? { multiDraw } : {},
@@ -16717,6 +16733,7 @@ function withJournalGpu(gpu, journal) {
     runCompute: (computeId, entry, uniformData, workgroups) => gpu.runCompute(computeId, entry, uniformData, workgroups),
     deleteCompute: (computeId) => gpu.deleteCompute(computeId),
     bindTexture: (textureOrViewId) => gpu.bindTexture(textureOrViewId),
+    bindCommandTextures: (textureIds) => gpu.bindCommandTextures(textureIds),
     beginPass: (clearIndex) => gpu.beginPass(clearIndex),
     draw: (count, instances) => gpu.draw(count, instances),
     bindIndexBuffer: (data) => gpu.bindIndexBuffer(data),
@@ -16933,6 +16950,7 @@ function createResourceSessionGPU(raw, journal) {
     createCompute: (wgsl, uniformBytes2, bufferIds) => raw.createCompute(wgsl, uniformBytes2, bufferIds),
     runCompute: (computeId, entry, uniformData, workgroups) => raw.runCompute(computeId, entry, uniformData, workgroups),
     deleteCompute: (computeId) => raw.deleteCompute(computeId),
+    bindCommandTextures: (textureIds) => raw.bindCommandTextures(textureIds),
     bindTexture: (textureOrViewId) => {
       touchTexOrView(textureOrViewId);
       raw.bindTexture(rawTexOrView(textureOrViewId));

@@ -114,6 +114,11 @@ export function createRecordingGPU(): RecordingGPU {
       calls.push(`runCompute(${computeId},${entry},${uniformData.length},${workgroups})`),
     deleteCompute: computeId => calls.push(`deleteCompute(${computeId})`),
     bindTexture: textureId => calls.push(`bindTexture(${textureId})`),
+    // Task 228p — the executor's per-command bind EXPANDS into the per-id
+    // entries the order contracts observe (pipeline → bindTexture → draw).
+    bindCommandTextures: textureIds => {
+      for (let t = 0; t < textureIds.length; t++) calls.push(`bindTexture(${textureIds[t]})`)
+    },
     beginPass: clearIndex => {
       currentTarget = 0
       passOpen = true

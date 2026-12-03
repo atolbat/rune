@@ -207,7 +207,21 @@ export function createGpuExecutor(options: GpuExecutorOptions): GpuTapeExecutor 
       }
     }
     if (dirty.length === 0) return
-    if (dirty.length > 1) dirty.sort(bySliceOffset)
+    // Task 228p — the mark order is usually ALREADY the offset order (the
+    // tape's record order follows the compile order — the arena's slices
+    // ascend with command id): one O(n) verify replaces the O(n log n)
+    // sort in the steady state (an animated scene re-marks the same
+    // ascending sequence every frame).
+    if (dirty.length > 1) {
+      let sorted = true
+      let last = dirty[0]!.sliceOffset
+      for (let di = 1; di < dirty.length; di++) {
+        const off = dirty[di]!.sliceOffset
+        if (off < last) { sorted = false; break }
+        last = off
+      }
+      if (!sorted) dirty.sort(bySliceOffset)
+    }
     // the merge walk: a run's window [from, to), the max per-slice binding
     // window, the run's member count (1 member → the classic call verbatim)
     let from = 0
@@ -422,8 +436,11 @@ export function createGpuExecutor(options: GpuExecutorOptions): GpuTapeExecutor 
     }
     // Task 145: indexed walk (no iterator protocol per draw; JSC usually
     // inlines array for..of, but the indexed form is guaranteed).
-    const textureIds = command.textureIds
-    for (let t = 0; t < textureIds.length; t++) gpu.bindTexture(textureIds[t])
+    // Task 228p — the per-command texture memo (see realGPU's
+    // bindCommandTextures): the command's static ids array rides the
+    // facade's reference-compare memo — the per-draw bindTexture loop +
+    // flush ring scan + key-string path collapse to two compares.
+    gpu.bindCommandTextures(command.textureIds)
     // Task 180 — THE INDEX TIER: bind the static index pattern (data-keyed
     // cache, pass-scoped bind memo inside the facade) and draw indexed.
     // The tape's count IS the index count for an indexed command.

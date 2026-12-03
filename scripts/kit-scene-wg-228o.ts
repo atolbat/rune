@@ -19,6 +19,7 @@ function arg(name, def) {
 }
 const FRAMES = arg('frames', 480)
 const RUNS = arg('runs', 5)
+const TR = arg('tr', 64) // the transparent interleave size (the flush-path amplifier)
 
 const mockContext = {
   configure: () => {},
@@ -123,7 +124,7 @@ async function boot() {
   const cmdsB: WgpuCommand[] = []
   for (let i = 0; i < 64; i++) cmdsB.push(r.command(specB))
   const cmdsC: WgpuCommand[] = []
-  for (let i = 0; i < 64; i++) cmdsC.push(r.command(i % 2 === 0 ? specC0 : specC1))
+  for (let i = 0; i < TR; i++) cmdsC.push(r.command(i % 2 === 0 ? specC0 : specC1))
   const cmdD = r.command(specD)
 
   // THE TYPICAL MULTI-OBJECT PASS PATTERN: the first capture opens the

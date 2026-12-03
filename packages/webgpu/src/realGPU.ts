@@ -1407,6 +1407,16 @@ export async function createRealGPU(
   const FLUSH_MEMO_SLOTS = 4
   const flushMemoRing: ({ pipelineId: number; count: number; ids: number[]; group: GPUBindGroup } | null)[] = new Array(FLUSH_MEMO_SLOTS).fill(null)
   let flushMemoCursor = 0
+  // Task 228p — the executor's per-command texture bind: ONE facade call
+  // per draw (the ids loop lives inside). The flush's Task-228o ring is the
+  // real memo structure here — it answers any texture-set repeat within 4
+  // draws (the sorted transparent pass's alternation included); a
+  // per-command memo on top measured as pure overhead on the churn
+  // pattern (the miss path paid the ring scan AND the memo bookkeeping).
+  function bindCommandTextures(textureIds: readonly number[]): void {
+    if (textureIds.length === 0) return
+    for (let t = 0; t < textureIds.length; t++) bindTexture(textureIds[t])
+  }
   function flushTextureBindGroup(): void {
     if (pendingTextureIds.length === 0) return
     if (pass === null) {
@@ -2875,6 +2885,7 @@ export async function createRealGPU(
     bindExternalVertexBuffer,
     bindStorageBuffer,
     bindTexture,
+    bindCommandTextures,
     beginPass,
     draw,
     // Task 174 — PRESENCE == CAPABILITY: the tier's indirect shape is
