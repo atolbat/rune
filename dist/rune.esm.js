@@ -14732,6 +14732,27 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
   const pipelineRecords = [undefined];
   const vertexBuffers = new Map;
   const textureBindGroups = new Map;
+  const shaderModules = new Map;
+  const bindGroupLayouts = new Map;
+  const pipelineLayouts = new Map;
+  const samplers = new Map;
+  function cachedLayout(key, make) {
+    let l = bindGroupLayouts.get(key);
+    if (l === undefined) {
+      l = make();
+      bindGroupLayouts.set(key, l);
+    }
+    return l;
+  }
+  function cachedPipelineLayout(key, layouts, shapes) {
+    const key2 = "pl:" + shapes.join("|");
+    let pl = pipelineLayouts.get(key2);
+    if (pl === undefined) {
+      pl = device.createPipelineLayout({ bindGroupLayouts: layouts });
+      pipelineLayouts.set(key2, pl);
+    }
+    return pl;
+  }
   const passDescriptorCache = new Map;
   const targets = new Map;
   const targetExtraTextureIds = new Map;
@@ -14881,14 +14902,19 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
       const clamped = Math.max(1, Math.min(requested, limit));
       appliedAniso = clamped;
     }
-    const sampler = device.createSampler({
-      magFilter: filterable ? "linear" : "nearest",
-      minFilter: filterable ? "linear" : "nearest",
-      mipmapFilter: mipLevels > 1 && filterable ? "linear" : "nearest",
-      addressModeU: options?.wrap === "repeat" ? "repeat" : "clamp-to-edge",
-      addressModeV: options?.wrap === "repeat" ? "repeat" : "clamp-to-edge",
-      ...appliedAniso > 1 ? { maxAnisotropy: appliedAniso } : {}
-    });
+    const samplerKey = `${filterable ? "f" : "n"}|${mipLevels > 1 && filterable ? "m" : "0"}|${options?.wrap === "repeat" ? "r" : "c"}|${appliedAniso}`;
+    let sampler = samplers.get(samplerKey);
+    if (sampler === undefined) {
+      sampler = device.createSampler({
+        magFilter: filterable ? "linear" : "nearest",
+        minFilter: filterable ? "linear" : "nearest",
+        mipmapFilter: mipLevels > 1 && filterable ? "linear" : "nearest",
+        addressModeU: options?.wrap === "repeat" ? "repeat" : "clamp-to-edge",
+        addressModeV: options?.wrap === "repeat" ? "repeat" : "clamp-to-edge",
+        ...appliedAniso > 1 ? { maxAnisotropy: appliedAniso } : {}
+      });
+      samplers.set(samplerKey, sampler);
+    }
     const id = nextTextureId++;
     textureRecords[id] = {
       texture,
@@ -14977,13 +15003,13 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
       uboGroup = null;
       currentPipeline = null;
     }
-    const layout = device.createBindGroupLayout({
+    const layout = cachedLayout("g0:uniform-dynamic", () => device.createBindGroupLayout({
       entries: [{
         binding: 0,
         visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
         buffer: { type: "uniform", hasDynamicOffset: true }
       }]
-    });
+    }));
     uboGroup = device.createBindGroup({
       layout,
       entries: [{ binding: 0, resource: { buffer: ubo, size: uboBindingWindow } }]
@@ -15011,21 +15037,27 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
     const wgsl = record.wgsl;
     const attrs = record.attrs;
     const desc = record.desc;
-    const module = device.createShaderModule({ code: wgsl });
+    let module = shaderModules.get(wgsl);
+    if (module === undefined) {
+      module = device.createShaderModule({ code: wgsl });
+      shaderModules.set(wgsl, module);
+    }
     module.getCompilationInfo().then((info) => {
       for (const message of info.messages) {
         if (message.type === "error")
           onGpuError?.(`WGSL: ${message.message} (line ${message.lineNum})`);
       }
     }).catch(() => {});
-    const group0 = device.createBindGroupLayout({
+    const group0Shape = "g0:uniform-dynamic";
+    const group0 = cachedLayout(group0Shape, () => device.createBindGroupLayout({
       entries: [{
         binding: 0,
         visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
         buffer: { type: "uniform", hasDynamicOffset: true }
       }]
-    });
+    }));
     const layouts = [group0];
+    const layoutShapes = [group0Shape];
     if (record.hasTextures) {
       const textureEntries = [];
       const arrayBindings = record.textureArrayBindings ?? [];
@@ -15039,29 +15071,33 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
           }
         });
       }
-      layouts.push(device.createBindGroupLayout({
+      const g1Shape = `g1:${variant}|${(record.textureBindings.length > 0 ? record.textureBindings : [1]).join(",")}|${arrayBindings.join(".")}`;
+      layouts.push(cachedLayout(g1Shape, () => device.createBindGroupLayout({
         entries: [
           { binding: 0, visibility: GPUShaderStage.FRAGMENT, sampler: { type: variant === "float" ? "filtering" : "non-filtering" } },
           ...textureEntries
         ]
-      }));
+      })));
+      layoutShapes.push(g1Shape);
       if (variant === "unfilterable-float" && /\btextureSample\s*\(/.test(wgsl)) {
         onGpuError?.("rgba32float without feature float32-filterable: WGSL calls textureSample — it requires a filterable texture (sampleType float). For unfilterable-float, textureSampleLevel(t, s, uv, level) is allowed — it is valid for filterable textures too (level 0 = base mip).");
       }
     } else if (record.hasStorage) {
-      layouts.push(device.createBindGroupLayout({ entries: [] }));
+      layouts.push(cachedLayout("g1:empty", () => device.createBindGroupLayout({ entries: [] })));
+      layoutShapes.push("g1:empty");
     }
     if (record.hasStorage) {
-      layouts.push(device.createBindGroupLayout({
+      layouts.push(cachedLayout("g2:storage-ro", () => device.createBindGroupLayout({
         entries: [{
           binding: 0,
           visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
           buffer: { type: "read-only-storage" }
         }]
-      }));
+      })));
+      layoutShapes.push("g2:storage-ro");
     }
     return device.createRenderPipeline({
-      layout: device.createPipelineLayout({ bindGroupLayouts: layouts }),
+      layout: cachedPipelineLayout("", layouts, layoutShapes),
       vertex: {
         module,
         entryPoint: "vsMain",
@@ -15283,7 +15319,9 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
     resolveScratch.filterable = record.filterable;
     return resolveScratch;
   }
-  let flushMemoBox = null;
+  const FLUSH_MEMO_SLOTS = 4;
+  const flushMemoRing = new Array(FLUSH_MEMO_SLOTS).fill(null);
+  let flushMemoCursor = 0;
   function flushTextureBindGroup() {
     if (pendingTextureIds.length === 0)
       return;
@@ -15294,11 +15332,13 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
     const record = pipelineOfTexture();
     const bindings = record !== undefined && record.textureBindings.length > 0 ? record.textureBindings : [1];
     const count = bindings.length;
-    const memo = flushMemoBox;
-    if (memo !== null && memo.pipelineId === currentPipelineId && memo.count === count && memo.ids.length === pendingTextureIds.length) {
+    for (let at = 0;at < FLUSH_MEMO_SLOTS; at++) {
+      const memo = flushMemoRing[at];
+      if (memo === null || memo.pipelineId !== currentPipelineId || memo.count !== count || memo.ids.length !== pendingTextureIds.length)
+        continue;
       let same = true;
-      for (let at = 0;at < memo.ids.length; at++) {
-        if (memo.ids[at] !== pendingTextureIds[at]) {
+      for (let e = 0;e < memo.ids.length; e++) {
+        if (memo.ids[e] !== pendingTextureIds[e]) {
           same = false;
           break;
         }
@@ -15350,7 +15390,8 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
     }
     pass.setBindGroup(1, group);
     boundGroup1 = group;
-    flushMemoBox = { pipelineId: currentPipelineId, count, ids: pendingTextureIds.slice(), group };
+    flushMemoRing[flushMemoCursor] = { pipelineId: currentPipelineId, count, ids: pendingTextureIds.slice(), group };
+    flushMemoCursor = flushMemoCursor + 1 & 3;
     pendingTextureIds.length = 0;
   }
   function beginPass(_clearIndex) {
@@ -15903,8 +15944,11 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
     const record = textureRecords[textureId];
     if (record === undefined)
       return;
-    if (flushMemoBox !== null && flushMemoBox.ids.includes(textureId))
-      flushMemoBox = null;
+    for (let at = 0;at < FLUSH_MEMO_SLOTS; at++) {
+      const memo = flushMemoRing[at];
+      if (memo !== null && memo.ids.includes(textureId))
+        flushMemoRing[at] = null;
+    }
     for (const key of textureBindGroups.keys()) {
       const parts = key.split(":");
       if (parts.length > 2 && parts[2].split(",").includes(String(textureId))) {
@@ -15921,8 +15965,11 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
     textureRecords[textureId] = undefined;
   }
   function invalidateTextureViewBindGroups(viewId) {
-    if (flushMemoBox !== null && flushMemoBox.ids.includes(viewId))
-      flushMemoBox = null;
+    for (let at = 0;at < FLUSH_MEMO_SLOTS; at++) {
+      const memo = flushMemoRing[at];
+      if (memo !== null && memo.ids.includes(viewId))
+        flushMemoRing[at] = null;
+    }
     for (const key of textureBindGroups.keys()) {
       const parts = key.split(":");
       if (parts.length > 2 && parts[2].split(",").includes(String(viewId))) {
@@ -16008,6 +16055,10 @@ async function createRealGPU(canvas, onGpuError, onDeviceLost, hints) {
     vertexBuffers.clear();
     lastVertexData = undefined;
     lastVertexBuffer = undefined;
+    shaderModules.clear();
+    bindGroupLayouts.clear();
+    pipelineLayouts.clear();
+    samplers.clear();
     for (const buf of indexBuffers.values()) {
       buf.destroy();
     }

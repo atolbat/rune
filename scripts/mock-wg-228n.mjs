@@ -14,7 +14,7 @@ export function installWGMock() {
   g.GPUShaderStage ??= { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 }
   g.GPUMapMode ??= { READ: 1, WRITE: 2 }
   let nextId = 1
-  const frame = { setPipeline: 0, setBindGroup: 0, setVertexBuffer: 0, setIndexBuffer: 0, draw: 0, drawIndexed: 0, writeBuffer: 0, bytes: 0, beginRenderPass: 0, submit: 0, createBindGroup: 0 }
+  const frame = { setPipeline: 0, setBindGroup: 0, setVertexBuffer: 0, setIndexBuffer: 0, draw: 0, drawIndexed: 0, writeBuffer: 0, bytes: 0, beginRenderPass: 0, submit: 0, createBindGroup: 0, createShaderModule: 0, createBindGroupLayout: 0, createPipelineLayout: 0, createSampler: 0, createRenderPipeline: 0, createTexture: 0, createBuffer: 0 }
   const total = { ...frame }
 
   const bump = (k) => { frame[k]++; total[k]++ }
@@ -50,14 +50,14 @@ export function installWGMock() {
     destroy: () => {},
     features: new Set(),
     limits: {},
-    createBuffer: (desc) => mockBuffer(desc),
-    createTexture: (desc) => mockTexture(desc),
-    createSampler: () => ({}),
-    createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
-    createBindGroupLayout: () => ({}),
-    createPipelineLayout: () => ({}),
+    createBuffer: (desc) => { bump('createBuffer'); return mockBuffer(desc) },
+    createTexture: (desc) => { bump('createTexture'); return mockTexture(desc) },
+    createSampler: () => { bump('createSampler'); return {} },
+    createShaderModule: () => { bump('createShaderModule'); return { getCompilationInfo: async () => ({ messages: [] }) } },
+    createBindGroupLayout: () => { bump('createBindGroupLayout'); return {} },
+    createPipelineLayout: () => { bump('createPipelineLayout'); return {} },
     createBindGroup: () => { bump('createBindGroup'); return {} },
-    createRenderPipeline: () => ({}),
+    createRenderPipeline: () => { bump('createRenderPipeline'); return {} },
     createComputePipeline: () => ({}),
     createCommandEncoder: () => mockEncoder,
     createQuerySet: () => ({}),

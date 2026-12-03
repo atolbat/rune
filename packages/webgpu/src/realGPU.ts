@@ -158,6 +158,33 @@ export async function createRealGPU(
   // user-facing handle.
   const vertexBuffers = new Map<Float32Array | Int16Array | Int8Array, GPUBuffer>()
   const textureBindGroups = new Map<string, GPUBindGroup>()
+  // Task 228o — THE DRIVER-OBJECT REUSE CACHES («смазать шестерни»): the
+  // typical heavy scene pays the SAME driver object many times over — the
+  // WGSL source was re-compiled for every pipeline VARIANT twin (24 shader
+  // compiles of 8 sources in the scene bench), every pipeline built its
+  // own byte-identical group-0 bind group layout (63 layout objects of ~8
+  // shapes), a fresh pipeline layout wrapper per pipeline, and a fresh
+  // sampler per texture (21 samplers of 4 shapes). Object identity is the
+  // spec-clean reuse shape: bind groups created with the cached layout
+  // object are compatible with every pipeline layout that references it —
+  // the caches are keyed by the descriptor SHAPE (a compact string), the
+  // maps clear with dispose (device.destroy() frees the objects).
+  const shaderModules = new Map<string, GPUShaderModule>()
+  const bindGroupLayouts = new Map<string, GPUBindGroupLayout>()
+  const pipelineLayouts = new Map<string, GPUPipelineLayout>()
+  const samplers = new Map<string, GPUSampler>()
+  /** The Task-228o shape cache: one driver object per descriptor shape. */
+  function cachedLayout(key: string, make: () => GPUBindGroupLayout): GPUBindGroupLayout {
+    let l = bindGroupLayouts.get(key)
+    if (l === undefined) { l = make(); bindGroupLayouts.set(key, l) }
+    return l
+  }
+  function cachedPipelineLayout(key: string, layouts: readonly (GPUBindGroupLayout | null)[], shapes: readonly string[]): GPUPipelineLayout {
+    const key2 = 'pl:' + shapes.join('|')
+    let pl = pipelineLayouts.get(key2)
+    if (pl === undefined) { pl = device.createPipelineLayout({ bindGroupLayouts: layouts as GPUBindGroupLayout[] }); pipelineLayouts.set(key2, pl) }
+    return pl
+  }
   // Task 228g — THE OFFSCREEN PASS-DESCRIPTOR CACHE (see bindTarget): the
   // assembled GPURenderPassDescriptor per (targetId, clear) with the view
   // identity fingerprint — a re-created/expanded view set rebuilds, the
@@ -565,25 +592,35 @@ export async function createRealGPU(
       const clamped = Math.max(1, Math.min(requested, limit))
       appliedAniso = clamped
     }
-    const sampler = device.createSampler({
-      magFilter: filterable ? 'linear' : 'nearest',
-      minFilter: filterable ? 'linear' : 'nearest',
-      // mipmapFilter='linear' if there is a mip-chain. Otherwise 'nearest'
-      // (by default in WebGPU — sampling with mipmapFilter='nearest' ignores
-      // the mip-chain, always samples level 0 — which is what textures
-      // without mips need).
-      mipmapFilter: mipLevels > 1 && filterable ? 'linear' : 'nearest',
-      // Task 223 — THE WRAP LAW: 'repeat' for tiling textures (a tree's
-      // bark V-wraps along every branch tube, the foliage noise wraps
-      // over its UV span); the default stays clamp-to-edge (every
-      // existing consumer's shape).
-      addressModeU: options?.wrap === 'repeat' ? 'repeat' : 'clamp-to-edge',
-      addressModeV: options?.wrap === 'repeat' ? 'repeat' : 'clamp-to-edge',
-      // maxAnisotropy: applied with mipmapFilter='linear'. WebGPU itself
-      // validates: maxAnisotropy must be ∈ {1, 2, 4, 8, 16} and ≤
-      // device.limits.maxAnisotropy. On mobile=1 — neutral effect.
-      ...(appliedAniso > 1 ? { maxAnisotropy: appliedAniso } : {}),
-    })
+    // Task 228o — the SAMPLER shape cache: the descriptor space is tiny
+    // (filterable × mip × wrap × aniso — 4 shapes carried 21 textures in
+    // the scene bench); one driver sampler per shape, every texture's
+    // record references it. The immutable sampler descriptor — sharing is
+    // the spec-clean shape (samplers are stateless resources).
+    const samplerKey = `${filterable ? 'f' : 'n'}|${mipLevels > 1 && filterable ? 'm' : '0'}|${options?.wrap === 'repeat' ? 'r' : 'c'}|${appliedAniso}`
+    let sampler = samplers.get(samplerKey)
+    if (sampler === undefined) {
+      sampler = device.createSampler({
+        magFilter: filterable ? 'linear' : 'nearest',
+        minFilter: filterable ? 'linear' : 'nearest',
+        // mipmapFilter='linear' if there is a mip-chain. Otherwise 'nearest'
+        // (by default in WebGPU — sampling with mipmapFilter='nearest' ignores
+        // the mip-chain, always samples level 0 — which is what textures
+        // without mips need).
+        mipmapFilter: mipLevels > 1 && filterable ? 'linear' : 'nearest',
+        // Task 223 — THE WRAP LAW: 'repeat' for tiling textures (a tree's
+        // bark V-wraps along every branch tube, the foliage noise wraps
+        // over its UV span); the default stays clamp-to-edge (every
+        // existing consumer's shape).
+        addressModeU: options?.wrap === 'repeat' ? 'repeat' : 'clamp-to-edge',
+        addressModeV: options?.wrap === 'repeat' ? 'repeat' : 'clamp-to-edge',
+        // maxAnisotropy: applied with mipmapFilter='linear'. WebGPU itself
+        // validates: maxAnisotropy must be ∈ {1, 2, 4, 8, 16} and ≤
+        // device.limits.maxAnisotropy. On mobile=1 — neutral effect.
+        ...(appliedAniso > 1 ? { maxAnisotropy: appliedAniso } : {}),
+      })
+      samplers.set(samplerKey, sampler)
+    }
     const id = nextTextureId++
     textureRecords[id] = {
       texture,
@@ -785,14 +822,16 @@ export async function createRealGPU(
     }
     // The shared group-0 bind group: the binding covers the window (not a
     // fixed 256 B). The BGL descriptor is byte-identical to buildPipeline's
-    // group0 — structurally equal layouts are pipeline-compatible.
-    const layout = device.createBindGroupLayout({
+    // group0 — Task 228o makes that literal: THE SAME cached layout OBJECT
+    // (the shape cache — object identity is the pipeline-compatibility
+    // guarantee), not a structurally-equal twin.
+    const layout = cachedLayout('g0:uniform-dynamic', () => device.createBindGroupLayout({
       entries: [{
         binding: 0,
         visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
         buffer: { type: 'uniform', hasDynamicOffset: true },
       }],
-    })
+    }))
     uboGroup = device.createBindGroup({
       layout,
       entries: [{ binding: 0, resource: { buffer: ubo!, size: uboBindingWindow } }],
@@ -874,7 +913,14 @@ export async function createRealGPU(
     const wgsl = record.wgsl
     const attrs = record.attrs
     const desc = record.desc
-    const module = device.createShaderModule({ code: wgsl })
+    // Task 228o — the module cache: the SAME WGSL source was re-compiled
+    // per variant twin (the depth-less/format/MSAA axes) — one module per
+    // source instead (the scene bench: 24 compiles → 8).
+    let module = shaderModules.get(wgsl)
+    if (module === undefined) {
+      module = device.createShaderModule({ code: wgsl })
+      shaderModules.set(wgsl, module)
+    }
     // getCompilationInfo — best-effort diagnostics: on SwiftShader / a
     // GPU-process crash the promise may reject ("Instance dropped error") —
     // this is NOT an engine error, we swallow it to avoid an unhandled
@@ -884,14 +930,16 @@ export async function createRealGPU(
         if (message.type === 'error') onGpuError?.(`WGSL: ${message.message} (line ${message.lineNum})`)
       }
     }).catch(() => {})
-    const group0 = device.createBindGroupLayout({
+    const group0Shape = 'g0:uniform-dynamic'
+    const group0 = cachedLayout(group0Shape, () => device.createBindGroupLayout({
       entries: [{
         binding: 0,
         visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
         buffer: { type: 'uniform', hasDynamicOffset: true },
       }],
-    })
+    }))
     const layouts: GPUBindGroupLayout[] = [group0]
+    const layoutShapes: string[] = [group0Shape]
     if (record.hasTextures) {
       // Task 126: the texture entries sit at their DECLARED @binding
       // numbers (declaration order), NOT sequentially 1..N — the materials
@@ -912,12 +960,17 @@ export async function createRealGPU(
           },
         })
       }
-      layouts.push(device.createBindGroupLayout({
+      // Task 228o — the group-1 layout is cached by its SHAPE (the sample
+      // variant + the declared bindings + the array dimensions): the
+      // typical scene's materials share the shape — one layout object.
+      const g1Shape = `g1:${variant}|${(record.textureBindings.length > 0 ? record.textureBindings : [1]).join(',')}|${arrayBindings.join('.')}`
+      layouts.push(cachedLayout(g1Shape, () => device.createBindGroupLayout({
         entries: [
           { binding: 0, visibility: GPUShaderStage.FRAGMENT, sampler: { type: variant === 'float' ? 'filtering' : 'non-filtering' } },
           ...textureEntries,
         ],
-      }))
+      })))
+      layoutShapes.push(g1Shape)
       // Proactive diagnostics (Task 69): textureSample in WGSL is
       // incompatible with the 'unfilterable-float' variant — the pipeline
       // will not build. We say honestly how to fix it (textureSampleLevel
@@ -931,23 +984,27 @@ export async function createRealGPU(
       // group 2 (the storage) exists — so an EMPTY layout keeps the
       // numbering; bindStorageBuffer binds the empty bind group for it
       // (WebGPU: every layout slot must be bound at draw time).
-      layouts.push(device.createBindGroupLayout({ entries: [] }))
+      layouts.push(cachedLayout('g1:empty', () => device.createBindGroupLayout({ entries: [] })))
+      layoutShapes.push('g1:empty')
     }
     if (record.hasStorage) {
       // Task 193: group 2 — exactly one read-only storage, VERTEX-visible
       // (the bit-discard filter runs in the vertex stage; the fragment
       // visibility rides along for generality). Structurally equal to the
       // bind group's layout in bindStorageBuffer (the uboGroup rule).
-      layouts.push(device.createBindGroupLayout({
+      layouts.push(cachedLayout('g2:storage-ro', () => device.createBindGroupLayout({
         entries: [{
           binding: 0,
           visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
           buffer: { type: 'read-only-storage' },
         }],
-      }))
+      })))
+      layoutShapes.push('g2:storage-ro')
     }
     return device.createRenderPipeline({
-      layout: device.createPipelineLayout({ bindGroupLayouts: layouts }),
+      // Task 228o — the pipeline layout wrapper is cached by the group
+      // shapes too (the scene bench: 24 wrappers → ~8).
+      layout: cachedPipelineLayout('', layouts, layoutShapes),
       vertex: {
         module,
         entryPoint: 'vsMain',
@@ -1340,7 +1397,16 @@ export async function createRealGPU(
    *  — a set change = a new group. Hot path: a per-draw memo (pipelineId +
    *  ids, compared numerically) skips the string key and the Map lookup
    *  when the command repeats the same texture set — the common case. */
-  let flushMemoBox: { pipelineId: number; count: number; ids: number[]; group: GPUBindGroup } | null = null
+  // Task 228o — the memo grew from ONE box to a 4-slot RING: the single
+  // box answered the same-set repeat, but the TYPICAL transparent pass
+  // (sorted back-to-front) ALTERNATES texture sets — draw A, draw B, draw
+  // A, draw B… the box missed every draw and each paid the key string (a
+  // join) + a Map.get. The ring keeps the last four sets; the scan is
+  // ≤4 numeric compares. The invalidation walks the ring too (a destroyed
+  // texture's id must not answer a memo hit).
+  const FLUSH_MEMO_SLOTS = 4
+  const flushMemoRing: ({ pipelineId: number; count: number; ids: number[]; group: GPUBindGroup } | null)[] = new Array(FLUSH_MEMO_SLOTS).fill(null)
+  let flushMemoCursor = 0
   function flushTextureBindGroup(): void {
     if (pendingTextureIds.length === 0) return
     if (pass === null) {
@@ -1356,12 +1422,14 @@ export async function createRealGPU(
     const count = bindings.length
     // Memo fast path: the same texture set on the same pipeline class —
     // bind the remembered group directly (no key string, no Map.get).
-    const memo = flushMemoBox
-    if (memo !== null && memo.pipelineId === currentPipelineId && memo.count === count
-      && memo.ids.length === pendingTextureIds.length) {
+    // Task 228o — the ring: scan the last four (pipeline, set) pairs.
+    for (let at = 0; at < FLUSH_MEMO_SLOTS; at++) {
+      const memo = flushMemoRing[at]
+      if (memo === null || memo.pipelineId !== currentPipelineId || memo.count !== count
+        || memo.ids.length !== pendingTextureIds.length) continue
       let same = true
-      for (let at = 0; at < memo.ids.length; at++) {
-        if (memo.ids[at] !== pendingTextureIds[at]) { same = false; break }
+      for (let e = 0; e < memo.ids.length; e++) {
+        if (memo.ids[e] !== pendingTextureIds[e]) { same = false; break }
       }
       if (same) {
         // Task 165 — the group-1 assert memo: an EXACT group-object repeat
@@ -1424,7 +1492,8 @@ export async function createRealGPU(
     }
     pass.setBindGroup(1, group)
     boundGroup1 = group
-    flushMemoBox = { pipelineId: currentPipelineId, count, ids: pendingTextureIds.slice(), group }
+    flushMemoRing[flushMemoCursor] = { pipelineId: currentPipelineId, count, ids: pendingTextureIds.slice(), group }
+    flushMemoCursor = (flushMemoCursor + 1) & 3
     pendingTextureIds.length = 0
   }
 
@@ -2226,7 +2295,10 @@ export async function createRealGPU(
     if (record === undefined) return
     // Invalidate bind groups (including multi-texture compositions) that
     // involve this texture: on the next draw() the group will be recreated.
-    if (flushMemoBox !== null && flushMemoBox.ids.includes(textureId)) flushMemoBox = null
+    for (let at = 0; at < FLUSH_MEMO_SLOTS; at++) {
+      const memo = flushMemoRing[at]
+      if (memo !== null && memo.ids.includes(textureId)) flushMemoRing[at] = null
+    }
     for (const key of textureBindGroups.keys()) {
       const parts = key.split(':')
       if (parts.length > 2 && parts[2].split(',').includes(String(textureId))) {
@@ -2247,7 +2319,10 @@ export async function createRealGPU(
 
   /** Evicts from the cache all compositions containing the sub-view (viewId). */
   function invalidateTextureViewBindGroups(viewId: number): void {
-    if (flushMemoBox !== null && flushMemoBox.ids.includes(viewId)) flushMemoBox = null
+    for (let at = 0; at < FLUSH_MEMO_SLOTS; at++) {
+      const memo = flushMemoRing[at]
+      if (memo !== null && memo.ids.includes(viewId)) flushMemoRing[at] = null
+    }
     for (const key of textureBindGroups.keys()) {
       const parts = key.split(':')
       if (parts.length > 2 && parts[2].split(',').includes(String(viewId))) {
@@ -2354,6 +2429,12 @@ export async function createRealGPU(
     vertexBuffers.clear()
     lastVertexData = undefined
     lastVertexBuffer = undefined
+    // Task 228o — the driver-object shape caches die with the device
+    // (a fresh facade re-creates them lazily).
+    shaderModules.clear()
+    bindGroupLayouts.clear()
+    pipelineLayouts.clear()
+    samplers.clear()
     // Task 180 — the index tier's cache dies with the same stroke.
     for (const buf of indexBuffers.values()) {
       buf.destroy()

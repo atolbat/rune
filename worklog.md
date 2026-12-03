@@ -3612,3 +3612,58 @@ BELOW the GL leg's 0.552 at the same load.
 THE GATES: tsc 0; the full battery 2275 tests 0 fail; the pixel gates 0
 px on all four techs vs the 228i baseline; the drag gate EXACT pins
 (366278/117858/0); verify-228d PASS; WGDRAG PASS. v=246.
+
+## Task 228o — ROUND SIX: the reuse audit — «смазать шестерни» (typical heavy scenes)
+
+THE TASK: «максимальный реюз, меньше переключений внутренних стэйтов» — typical
+scenes: lots of geometry from few specs, instancing, transparency, post
+processing on top.
+
+THE SCENE BENCH — scripts/kit-scene-wg-228o.ts (NEW): the typical heavy scene
+through the REAL createRealGPU facade over the mock: 4 specs shared across 321
+commands (geometry reuse), a grass draw with instances=2048 (ONE draw, ONE
+uniform slice), a transparent pair interleaved (the texture-set alternation),
+and the post chain shadow(depth) → HDR → blur → tonemap → canvas. The bench
+also pinned THE PASS-SWITCH SHAPE: `surf.capture(cmd, { clear: false })`
+continues the surface's pass (the bindTarget early-return keeps ONE pass) —
+a capture per command with the default clear would open a pass per draw
+(389 passes/frame in the first run — the pattern to AVOID, the library
+already gives the coalescing through clear:false).
+
+THE AUDIT (the reuse gaps the bench's RUN totals exposed — 24 shader
+compiles of 8 sources, 63 bind group layouts of ~8 shapes, 24 pipeline
+layout wrappers, 21 samplers of 4 shapes):
+• THE SHADER-MODULE CACHE — the SAME WGSL was re-compiled for every pipeline
+  VARIANT twin (the depth-less/format/MSAA/blend axes): one
+  createShaderModule per source now (24 → 9 compiles over the scene's life).
+• THE BIND-GROUP-LAYOUT SHAPE CACHE — group-0 was byte-identical per
+  pipeline build (63 objects); group-1 keyed by (variant, declared bindings,
+  array dimensions); the empty/storage group shapes too. Object identity IS
+  the spec-clean compatibility guarantee: bind groups created with the
+  cached layout are compatible with every pipeline layout referencing it —
+  ensureUBO's group-0 now shares THE SAME object (was a structural twin).
+• THE PIPELINE-LAYOUT CACHE — the wrapper keyed by the group shapes
+  (24 → 6).
+• THE SAMPLER SHAPE CACHE — (filterable × mip × wrap × aniso) is a tiny
+  space: one driver sampler per shape, every texture record references it
+  (21 → 6).
+• THE FLUSH-MEMO RING — the texture-bind memo grew from ONE box to 4 slots:
+  the sorted transparent pass ALTERNATES texture sets (A,B,A,B…) — the box
+  missed every draw and each paid the key-string join + a Map.get; the ring
+  scan is ≤4 numeric compares. The destroy invalidation walks the ring.
+All caches clear in dispose (device.destroy() frees the objects).
+
+THE NUMBERS (the interleaved A/B/A/B, the scene bench): the per-frame CPU
+is noise-dominated at this scene size (the caches are boot/lazy-side; the
+frame reads 0.285/0.293 → 0.296/0.288 ms — no regression, the call stream
+UNTOUCHED: passes=6, setPipeline=9, setBindGroup=521, draw=452 identical
+pre/post). The reuse is the deliverable: −63% shader compiles, −71% bind
+group layouts, −75% pipeline layouts, −71% samplers over the scene's life —
+faster boots (the WGSL compile is the most expensive driver call in the
+boot), fewer driver objects, less state for the driver to track.
+
+THE GATES: tsc 0; the full battery 2275 tests 0 fail; the pixel gates 0 px
+on all four techs vs the 228i baseline (the csm row flaked ONCE — a
+SwiftShader context loss at boot on the UNCHANGED dist, recovered after a
+cooldown: darkFrac 0.99 → 0.084, a flake, not a diff); the drag gate EXACT
+pins; verify-228d PASS; WGDRAG PASS. v=247.
