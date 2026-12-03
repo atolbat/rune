@@ -39,6 +39,22 @@ export interface WgpuDrawSpec {
   readonly shader: { readonly wgsl: string }
   readonly pipeline?: GpuPipelineDesc
   readonly uniforms?: Record<string, unknown>
+  /** Task 228m — THE SETTLE CONTRACTS (the GL leg's 228l, WG-spelled):
+   *  the named uniform fields promise their value is content-stable so the
+   *  record loop can skip the slice walk. stableUniforms — "the content
+   *  does not change while the returned reference repeats" (numbers
+   *  compare by value): on a repeat the loop skips the lane walk, the
+   *  write and the dirty mark (the compare is against the PREVIOUS
+   *  reference of THIS ring slice, so A/B reference flips always differ
+   *  and re-write). frozenUniforms — the stronger settle-once promise:
+   *  after a ring slice's first record the value never changes — the
+   *  resolver CALL itself drops out of the steady state (the slice
+   *  uploads exactly once per slot; frozen implies stable). Violating the
+   *  contract leaves the old content live — documented, tested. Default:
+   *  absent — every command is byte-identical to the pre-228m stream. */
+  readonly stableUniforms?: readonly string[]
+  /** Task 228m — the frozen contract (see stableUniforms). */
+  readonly frozenUniforms?: readonly string[]
   /** M5 (Task 73): feed attribute — stride/offset of record interleaving
    *  (the pipeline builds arrayStride = stride, attribute offset = offset).
    *  Task 75: step='instance' — the record is read once per instance
@@ -75,13 +91,38 @@ export interface WgpuDrawSpec {
 export interface WgpuCommand {
   readonly id: number
   record(props: unknown, frameCtx: { time: number; dt: number; aspect: number }, writer: TapeWriter): void
-  lastProps: unknown
   /** Uniform field bindings: names + std140 slots (portability/diagnostics). */
   readonly bindings: readonly WgpuBinding[]
   /** Slice in the arena: base (dynamic-offset) + aligned size. */
   readonly slice: WgpuSliceRef
   /** Pipeline identifier (structural cache: identical specs — one id). */
   readonly pipelineId: number
+}
+
+/** Task 228m — the per-command uniform field: the wgsl reflection cache
+ *  SHARES the uniform infos across every command compiled from one source,
+ *  so the per-command resolver state (the declared value, the numeric
+ *  kind, the settle contracts) rides a per-command clone — the record
+ *  twins' per-field work collapses to one property read, an int switch
+ *  and one instanceof fork (the GL leg's 228j/k/l shape). */
+interface UniformField {
+  readonly name: string
+  readonly offset: number
+  readonly size: number
+  /** The field's original WGSL type (binding diagnostics). */
+  readonly type?: string
+  /** The declared spec value, captured at compile (the spec is a
+   *  declaration consumed by compileWgslSpec, not a mutable surface). */
+  readonly declared: unknown
+  /** 0=fn 1=signal 2=static 3=none — the twins switch on the small int
+   *  (a string switch never compiles to a V8 jump table). */
+  readonly kindCode: 0 | 1 | 2 | 3
+  /** The settle contracts (see WgpuDrawSpec.stableUniforms). */
+  readonly stable: boolean
+  readonly frozen: boolean
+  /** The per-ring-slice settle oracle (stable = the previous reference;
+   *  frozen = the settled-once marker). */
+  readonly lastRefs: (unknown | undefined)[]
 }
 
 export interface WgpuCompileContext {
@@ -165,7 +206,7 @@ interface RichCommand extends WgpuCommand {
   readonly storageId?: number
   readonly pipeline: GpuPipelineDesc
   readonly textureIds: readonly number[]
-  readonly fields: readonly WgslUniformInfo[]
+  readonly fields: readonly UniformField[]
   readonly sliceOffset: number
   readonly sliceBytes: number
   /** Task 227 — the ring: one 256-aligned base per ring position (length =
@@ -232,6 +273,268 @@ export function compileWgslSpec(spec: WgpuDrawSpec, ctx: WgpuCompileContext): Wg
     ? reflection.uniforms[reflection.uniforms.length - 1].offset + reflection.uniforms[reflection.uniforms.length - 1].size
     : 0
 
+  // Task 228m — the per-command fields (see UniformField) + the static
+  // count/instances (the per-record resolveNumber calls — out-of-line, the
+  // full resolve chain for a CONSTANT — drop to null checks).
+  const fields: UniformField[] = reflection.uniforms.map(info => {
+    const declared = spec.uniforms?.[info.name]
+    const kindCode: UniformField['kindCode'] = declared === undefined
+      ? 3
+      : typeof declared === 'function'
+        ? 0
+        : typeof declared === 'object' && declared !== null && 'peek' in declared
+          ? 1
+          : 2
+    return {
+      name: info.name,
+      offset: info.offset,
+      size: info.size,
+      type: info.type,
+      declared,
+      kindCode,
+      stable: spec.stableUniforms?.includes(info.name) === true,
+      frozen: spec.frozenUniforms?.includes(info.name) === true,
+      lastRefs: new Array(ctx.drawRing),
+    }
+  })
+  const countStatic = typeof spec.count === 'number' ? spec.count : null
+  const instancesStatic = spec.instances !== undefined && typeof spec.instances === 'number' ? spec.instances : null
+
+  // ── the record twins (the GL leg's 228j/k/l shape): the field walk is
+  // INLINED in the closure — the per-record out-of-line writeUniforms call
+  // (7 arguments, the JSC lesson's own warning) is gone; the resolver kind
+  // is the compile-time int switch; the Float32Array fork drops the
+  // per-lane ??/fround/row machinery (a Float32Array load is already
+  // float32-rounded — the raw compare is exact, the arena's writeF32
+  // discipline); the settle contracts skip the walk on a settled slot;
+  // the drawRing=1 twin (the demo's shape) drops the ring modulo and the
+  // indexed slice access. Semantics are writeUniforms' — bit-identical
+  // for every spec that does not opt into the contracts (documented on
+  // WgpuDrawSpec).
+  const floats = ctx.arena.floats
+  const laneSliceBase = sliceOffset >> 2
+
+  function recordSingleRing(props: unknown, frameCtx: { time: number; dt: number; aspect: number }, writer: TapeWriter): void {
+    const queue = ctx.pendingUploads // null until the executor activates the mark bus
+    for (let f = 0; f < fields.length; f++) {
+      const field = fields[f]
+      let value: unknown
+      switch (field.kindCode) {
+        case 0: value = (field.declared as (p: unknown, c: unknown) => unknown)(props, frameCtx); break
+        case 1: value = (field.declared as { peek(): unknown }).peek(); break
+        case 2: value = field.declared; break
+        default: continue
+      }
+      if (value === undefined) continue
+      // the settle oracle: stable — the slot's previous reference; frozen —
+      // the settled-once marker (the call's result is ignored after that)
+      if (field.stable || field.frozen) {
+        const last = field.lastRefs[0]
+        if (field.frozen ? last !== undefined : last === value) continue
+        field.lastRefs[0] = value
+      }
+      const base = laneSliceBase + (field.offset >> 2)
+      let changed = false
+      if (value instanceof Float32Array) {
+        // the 228k fork port: the raw compare leads (fround is the
+        // identity on a Float32Array load), the Task-179 NaN guard on the
+        // slow path, unrolled ×4, the short-array tail keeps the legacy
+        // ?? 0 rule (missing lanes read 0 — no stale lanes, no NaNs)
+        const lanes = field.size >> 2
+        const n = value.length < lanes ? value.length : lanes
+        let at = 0
+        for (; at + 4 <= n; at += 4) {
+          const b = base + at
+          let next = value[at], cur = floats[b]
+          if (next !== cur && !(next !== next && cur !== cur)) { floats[b] = next; changed = true }
+          next = value[at + 1]; cur = floats[b + 1]
+          if (next !== cur && !(next !== next && cur !== cur)) { floats[b + 1] = next; changed = true }
+          next = value[at + 2]; cur = floats[b + 2]
+          if (next !== cur && !(next !== next && cur !== cur)) { floats[b + 2] = next; changed = true }
+          next = value[at + 3]; cur = floats[b + 3]
+          if (next !== cur && !(next !== next && cur !== cur)) { floats[b + 3] = next; changed = true }
+        }
+        for (; at < n; at++) {
+          const b = base + at
+          const next = value[at], cur = floats[b]
+          if (next !== cur && !(next !== next && cur !== cur)) { floats[b] = next; changed = true }
+        }
+        for (; at < lanes; at++) {
+          const b = base + at
+          if (floats[b] !== 0) { floats[b] = 0; changed = true }
+        }
+      } else if (typeof value === 'number') {
+        // the scalar: lane 0 = the value, the rest 0 — the fround compare
+        // stays (a raw JS number is NOT float32-rounded)
+        const lanes = field.size >> 2
+        for (let at = 0; at < lanes; at++) {
+          const next = at === 0 ? value : 0
+          const b = base + at
+          const cur = floats[b]
+          if (next !== next && cur !== cur) continue
+          if (Math.fround(next) !== cur) { floats[b] = next; changed = true }
+        }
+      } else {
+        // the generic ArrayLike path — the ?? holes rule, the fround
+        // compare, the Task-185 row contract (all byte-identical to the
+        // writeUniforms walk)
+        const numbers = value as ArrayLike<number>
+        const first = numbers[0]
+        if (first !== null && first !== undefined && typeof first === 'object'
+          && (Array.isArray(first) || ArrayBuffer.isView(first))) {
+          const rows = numbers as ArrayLike<unknown>
+          const lanes = field.size >> 2
+          let lane = 0
+          for (let row = 0; row < rows.length && lane < lanes; row++) {
+            const r = rows[row]
+            if (r !== null && r !== undefined && typeof r === 'object'
+              && (Array.isArray(r) || ArrayBuffer.isView(r))) {
+              const entries = r as ArrayLike<number>
+              for (let j = 0; j < entries.length && lane < lanes; j++) {
+                const next = entries[j] ?? 0
+                const b = base + lane
+                const cur = floats[b]
+                if (!(next !== next && cur !== cur) && Math.fround(next) !== cur) { floats[b] = next; changed = true }
+                lane++
+              }
+            } else {
+              const next = (typeof r === 'number' ? r : (r ?? 0)) as number
+              const b = base + lane
+              const cur = floats[b]
+              if (!(next !== next && cur !== cur) && Math.fround(next) !== cur) { floats[b] = next; changed = true }
+              lane++
+            }
+          }
+          for (; lane < lanes; lane++) {
+            const b = base + lane
+            if (floats[b] !== 0) { floats[b] = 0; changed = true }
+          }
+        } else {
+          const lanes = field.size >> 2
+          for (let at = 0; at < lanes; at++) {
+            const next = numbers[at] ?? 0
+            const b = base + at
+            const cur = floats[b]
+            if (next !== next && cur !== cur) continue
+            if (Math.fround(next) !== cur) { floats[b] = next; changed = true }
+          }
+        }
+      }
+      if (changed) markSlotDirty(command, 0, queue)
+    }
+    const count = countStatic !== null ? countStatic : resolveNumber(spec.count, props, frameCtx)
+    const instances = instancesStatic !== null ? instancesStatic : (spec.instances === undefined ? 1 : resolveNumber(spec.instances, props, frameCtx))
+    writer.emit(OpCode.Draw, id, 0, count, instances)
+  }
+
+  function recordRing(props: unknown, frameCtx: { time: number; dt: number; aspect: number }, writer: TapeWriter): void {
+    const queue = ctx.pendingUploads
+    // Task 227 — the ring cursor (a plain double — % stays exact past
+    // 2^31); the Draw op's spare payload word (b) carries the index the
+    // executor binds back
+    const ringIndex = recordCursor % ctx.drawRing
+    recordCursor = recordCursor + 1
+    const sliceBase = sliceOffsets[ringIndex]!
+    for (let f = 0; f < fields.length; f++) {
+      const field = fields[f]
+      let value: unknown
+      switch (field.kindCode) {
+        case 0: value = (field.declared as (p: unknown, c: unknown) => unknown)(props, frameCtx); break
+        case 1: value = (field.declared as { peek(): unknown }).peek(); break
+        case 2: value = field.declared; break
+        default: continue
+      }
+      if (value === undefined) continue
+      if (field.stable || field.frozen) {
+        const last = field.lastRefs[ringIndex]
+        if (field.frozen ? last !== undefined : last === value) continue
+        field.lastRefs[ringIndex] = value
+      }
+      const base = (sliceBase + field.offset) >> 2
+      let changed = false
+      if (value instanceof Float32Array) {
+        const lanes = field.size >> 2
+        const n = value.length < lanes ? value.length : lanes
+        let at = 0
+        for (; at + 4 <= n; at += 4) {
+          const b = base + at
+          let next = value[at], cur = floats[b]
+          if (next !== cur && !(next !== next && cur !== cur)) { floats[b] = next; changed = true }
+          next = value[at + 1]; cur = floats[b + 1]
+          if (next !== cur && !(next !== next && cur !== cur)) { floats[b + 1] = next; changed = true }
+          next = value[at + 2]; cur = floats[b + 2]
+          if (next !== cur && !(next !== next && cur !== cur)) { floats[b + 2] = next; changed = true }
+          next = value[at + 3]; cur = floats[b + 3]
+          if (next !== cur && !(next !== next && cur !== cur)) { floats[b + 3] = next; changed = true }
+        }
+        for (; at < n; at++) {
+          const b = base + at
+          const next = value[at], cur = floats[b]
+          if (next !== cur && !(next !== next && cur !== cur)) { floats[b] = next; changed = true }
+        }
+        for (; at < lanes; at++) {
+          const b = base + at
+          if (floats[b] !== 0) { floats[b] = 0; changed = true }
+        }
+      } else if (typeof value === 'number') {
+        const lanes = field.size >> 2
+        for (let at = 0; at < lanes; at++) {
+          const next = at === 0 ? value : 0
+          const b = base + at
+          const cur = floats[b]
+          if (next !== next && cur !== cur) continue
+          if (Math.fround(next) !== cur) { floats[b] = next; changed = true }
+        }
+      } else {
+        const numbers = value as ArrayLike<number>
+        const first = numbers[0]
+        if (first !== null && first !== undefined && typeof first === 'object'
+          && (Array.isArray(first) || ArrayBuffer.isView(first))) {
+          const rows = numbers as ArrayLike<unknown>
+          const lanes = field.size >> 2
+          let lane = 0
+          for (let row = 0; row < rows.length && lane < lanes; row++) {
+            const r = rows[row]
+            if (r !== null && r !== undefined && typeof r === 'object'
+              && (Array.isArray(r) || ArrayBuffer.isView(r))) {
+              const entries = r as ArrayLike<number>
+              for (let j = 0; j < entries.length && lane < lanes; j++) {
+                const next = entries[j] ?? 0
+                const b = base + lane
+                const cur = floats[b]
+                if (!(next !== next && cur !== cur) && Math.fround(next) !== cur) { floats[b] = next; changed = true }
+                lane++
+              }
+            } else {
+              const next = (typeof r === 'number' ? r : (r ?? 0)) as number
+              const b = base + lane
+              const cur = floats[b]
+              if (!(next !== next && cur !== cur) && Math.fround(next) !== cur) { floats[b] = next; changed = true }
+              lane++
+            }
+          }
+          for (; lane < lanes; lane++) {
+            const b = base + lane
+            if (floats[b] !== 0) { floats[b] = 0; changed = true }
+          }
+        } else {
+          const lanes = field.size >> 2
+          for (let at = 0; at < lanes; at++) {
+            const next = numbers[at] ?? 0
+            const b = base + at
+            const cur = floats[b]
+            if (next !== next && cur !== cur) continue
+            if (Math.fround(next) !== cur) { floats[b] = next; changed = true }
+          }
+        }
+      }
+      if (changed) markSlotDirty(command, ringIndex, queue)
+    }
+    const count = countStatic !== null ? countStatic : resolveNumber(spec.count, props, frameCtx)
+    const instances = instancesStatic !== null ? instancesStatic : (spec.instances === undefined ? 1 : resolveNumber(spec.instances, props, frameCtx))
+    writer.emit(OpCode.Draw, id, ringIndex, count, instances)
+  }
+
   const command = {
     id,
     pipelineId,
@@ -241,7 +544,7 @@ export function compileWgslSpec(spec: WgpuDrawSpec, ctx: WgpuCompileContext): Wg
     storageId: spec.storage?.bufferId,
     pipeline: spec.pipeline ?? {},
     textureIds: boundTextures(reflection, spec),
-    fields: reflection.uniforms,
+    fields,
     bindings,
     slice: { base: sliceOffset, size: sliceBytes },
     sliceOffset,
@@ -252,20 +555,7 @@ export function compileWgslSpec(spec: WgpuDrawSpec, ctx: WgpuCompileContext): Wg
     uploadQueued: false,
     needsUpload: true,
     pipelineReady: false,
-    lastProps: undefined,
-    record(props: unknown, frameCtx: { time: number; dt: number; aspect: number }, writer: TapeWriter): void {
-      command.lastProps = props
-      // Task 227 — the ring cursor: consecutive records rotate through the
-      // slices; the Draw op's spare payload word (b) carries the index the
-      // executor binds back (the last drawRing records are simultaneously
-      // live — size the ring to the frame's worst case).
-      const ringIndex = recordCursor % ctx.drawRing
-      recordCursor = recordCursor + 1
-      writeUniforms(command as RichCommand, ctx.arena, spec, props, frameCtx, ctx.pendingUploads, ringIndex)
-      const count = resolveNumber(spec.count, props, frameCtx)
-      const instances = spec.instances === undefined ? 1 : resolveNumber(spec.instances, props, frameCtx)
-      writer.emit(OpCode.Draw, id, ringIndex, count, instances)
-    },
+    record: ctx.drawRing === 1 ? recordSingleRing : recordRing,
   } as RichCommand
 
   ctx.commands.push(command)
@@ -346,130 +636,6 @@ function boundTextures(reflection: WgslReflection, spec: WgpuDrawSpec): number[]
   return ids
 }
 
-/** Writes uniforms into the slice with comparison; any change = dirty slice.
- *  Task 145: the field walk is INDEXED with hoisted uniforms/floats/lanes and
- *  resolve INLINED (the Task-142/143 lesson: JSC keeps the small out-of-line
- *  call out-of-line; per-field resolve cost a call per field per frame). The
- *  semantics are bit-identical to the resolve() form — the spec.uniforms
- *  record reference is captured once per write and the field values are
- *  still read live from it (functions re-invoked, signals re-peeked, an
- *  in-place-mutated array re-read every frame). The false→true needsUpload
- *  transition pushes onto the pending queue (the executor's O(dirty)
- *  upload drain); queue === null — the legacy O(ops) walk executor. */
-function writeUniforms(
-  command: RichCommand,
-  arena: SliceArena,
-  spec: WgpuDrawSpec,
-  props: unknown,
-  frameCtx: { time: number; dt: number; aspect: number },
-  queue: WgpuCommand[] | null,
-  // Task 227 — the ROLLING CURSOR: this record's ring position — the
-  // fields write into THAT slice, and ITS dirty flag is the one that
-  // marks (the last record of a command no longer dirties the slice an
-  // earlier in-flight draw is about to consume).
-  ringIndex = 0,
-): void {
-  const fields = command.fields
-  const uniforms = spec.uniforms
-  if (uniforms === undefined) return
-  const floats = arena.floats
-  const sliceOffset = command.sliceOffsets[ringIndex] ?? command.sliceOffset
-  const fieldCount = fields.length
-  for (let f = 0; f < fieldCount; f++) {
-    const field = fields[f]
-    const declared = uniforms[field.name]
-    if (declared === undefined) continue
-    // resolve inlined: function → call, signal → peek, else — the value.
-    // (a `const` value: the `typeof value === 'number'` alias below must
-    // narrow through it — with a `let` TS drops the aliased-condition
-    // narrowing and the lane write stops type-checking)
-    let resolved: unknown
-    if (typeof declared === 'function') resolved = (declared as (p: unknown, c: unknown) => unknown)(props, frameCtx)
-    else if (typeof declared === 'object' && declared !== null && 'peek' in declared) {
-      resolved = (declared as ReadableSignal<unknown>).peek()
-    } else resolved = declared
-    if (resolved === undefined) continue
-    const value: unknown = resolved
-    // A scalar f32 is also a valid value (parity with the GL arena: write
-    // accepts number and ArrayLike). The scalar path reads the number
-    // directly — no [value] array allocation per field per frame.
-    const scalar = typeof value === 'number'
-    const numbers: ArrayLike<number> = scalar ? EMPTY : (value as ArrayLike<number>)
-    const base = (sliceOffset + field.offset) / 4
-    const lanes = field.size / 4
-    let changed = false
-    // Task 185 — THE NESTED CONTRACT (the arena's twin): a value whose
-    // first element is an Array/TypedArray row (the natural spelling of
-    // array<vec4<f32>> — "u_bones: [[x,y,z,w], …]") used to flatten into
-    // pure NaN lanes (numbers[at] ?? 0 handed the ROW OBJECT to the
-    // Float32Array store; ToNumber(row) = NaN — the Task-178 audit's
-    // "array-of-arrays writes NaN lanes" trap; the Task-179 guard stopped
-    // the per-frame re-dirty, the NaN garbage still shipped). Rows now
-    // flatten ROW-MAJOR; a non-row element is ONE lane with the flat-path
-    // semantics (null/undefined → 0, objects → NaN), byte-identical to
-    // the pre-185 flat behavior for degenerate shapes.
-    const first = scalar ? undefined : numbers[0]
-    if (first !== null && first !== undefined && typeof first === 'object'
-      && (Array.isArray(first) || ArrayBuffer.isView(first))) {
-      const rows = numbers as ArrayLike<unknown>
-      let lane = 0
-      for (let row = 0; row < rows.length && lane < lanes; row++) {
-        const r = rows[row]
-        if (r !== null && r !== undefined && typeof r === 'object'
-          && (Array.isArray(r) || ArrayBuffer.isView(r))) {
-          const entries = r as ArrayLike<number>
-          for (let j = 0; j < entries.length && lane < lanes; j++) {
-            const next = entries[j] ?? 0
-            const cur = floats[base + lane]
-            if (!(next !== next && cur !== cur) && Math.fround(next) !== cur) {
-              floats[base + lane] = next
-              changed = true
-            }
-            lane++
-          }
-        } else {
-          const next = (typeof r === 'number' ? r : (r ?? 0)) as number
-          const cur = floats[base + lane]
-          if (!(next !== next && cur !== cur) && Math.fround(next) !== cur) {
-            floats[base + lane] = next
-            changed = true
-          }
-          lane++
-        }
-      }
-      // The trailing pad — rows ran out before the lanes did: zero-fill the
-      // rest (the flat loop's own "missing → 0" rule; a [[1,2]] into a
-      // vec4 must not leave lanes 2..3 stale).
-      for (; lane < lanes; lane++) {
-        if (floats[base + lane] !== 0) {
-          floats[base + lane] = 0
-          changed = true
-        }
-      }
-      if (changed) markSlotDirty(command, ringIndex, queue)
-      continue
-    }
-    for (let at = 0; at < lanes; at++) {
-      const next = scalar ? (at === 0 ? value : 0) : (numbers[at] ?? 0)
-      // Task 179 — THE NaN GUARD: fround(NaN) !== NaN is ALWAYS true, so a
-      // field whose resolved value is NaN (an upstream math bug — e.g. an
-      // array-of-arrays uniform) re-dirtied the slice EVERY frame, a silent
-      // per-frame re-upload leak that the Task-178 audit documented. A NaN
-      // lane now writes ONCE (the first time the slot was not NaN) and
-      // stays stable; NaN → number and number → NaN transitions still count
-      // as changes. The GPU keeps receiving the NaN — this is the upload
-      // leak fix, not a value sanitizer.
-      const cur = floats[base + at]
-      if (next !== next && cur !== cur) continue
-      if (Math.fround(next) !== cur) {
-        floats[base + at] = next
-        changed = true
-      }
-    }
-    if (changed) markSlotDirty(command, ringIndex, queue)
-  }
-}
-
 /** Task 227 — the per-slot dirty mark: the ring position's flag rides up
  *  (needsUpload stays the "any slot dirty" summary), and the command
  *  enters the pending queue once (uploadQueued — the executor's drain
@@ -483,5 +649,3 @@ function markSlotDirty(command: RichCommand, ringIndex: number, queue: WgpuComma
   }
 }
 
-/** Placeholder for the scalar path (the loop reads the number itself). */
-const EMPTY: ArrayLike<number> = [0]

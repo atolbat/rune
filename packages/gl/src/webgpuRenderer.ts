@@ -122,6 +122,11 @@ export interface WebGpuRenderer {
 export interface WebGpuRendererOptions {
   readonly canvas: AnyCanvas | string
   readonly dpr?: number
+  /** Task 228m — the slice arena's byte capacity (the WG twin of the GL
+   *  leg's arenaFloats): K commands × drawRing × 256-aligned slices must
+   *  fit; the default 64KB covers the demo-scale scenes, a load bench
+   *  (kit-load-wg-228m) raises it. */
+  readonly sliceArenaBytes?: number
   readonly uploads?: UploadSchedulerOptions
   /** Task 116: the CANVAS clear (color + depth) — forwarded to
    *  gpu.setCanvasClearColor and applied by every canvas pass with
@@ -225,7 +230,7 @@ export async function createWebGpuRenderer(options: WebGpuRendererOptions): Prom
   const feeds = new Set<RendererFeed>() // M5: sync at the frame boundary
   const builtinValues = createPassBuiltins() // u_time/u_resolution/u_texel of passes
   const writer = createTapeWriter(64)
-  const arena: SliceArena = createSliceArena(1 << 16)
+  const arena: SliceArena = createSliceArena(options.sliceArenaBytes ?? (1 << 16))
   const wgslCtx: WgpuCompileContext = createWgpuContext(arena, options.drawRing ?? 1)
   // the executor holds THE SAME reference to the command array: compileWgslSpec appends to it.
   // Task 145: context wiring — the O(dirty) pending-upload queue (the

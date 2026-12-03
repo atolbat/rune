@@ -13778,6 +13778,322 @@ function compileWgslSpec(spec, ctx) {
     slot: { offset: field.offset, size: field.size }
   }));
   const usedBytes = reflection.uniforms.length > 0 ? reflection.uniforms[reflection.uniforms.length - 1].offset + reflection.uniforms[reflection.uniforms.length - 1].size : 0;
+  const fields = reflection.uniforms.map((info) => {
+    const declared = spec.uniforms?.[info.name];
+    const kindCode = declared === undefined ? 3 : typeof declared === "function" ? 0 : typeof declared === "object" && declared !== null && ("peek" in declared) ? 1 : 2;
+    return {
+      name: info.name,
+      offset: info.offset,
+      size: info.size,
+      type: info.type,
+      declared,
+      kindCode,
+      stable: spec.stableUniforms?.includes(info.name) === true,
+      frozen: spec.frozenUniforms?.includes(info.name) === true,
+      lastRefs: new Array(ctx.drawRing)
+    };
+  });
+  const countStatic = typeof spec.count === "number" ? spec.count : null;
+  const instancesStatic = spec.instances !== undefined && typeof spec.instances === "number" ? spec.instances : null;
+  const floats = ctx.arena.floats;
+  const laneSliceBase = sliceOffset >> 2;
+  function recordSingleRing(props, frameCtx, writer) {
+    const queue2 = ctx.pendingUploads;
+    for (let f = 0;f < fields.length; f++) {
+      const field = fields[f];
+      let value;
+      switch (field.kindCode) {
+        case 0:
+          value = field.declared(props, frameCtx);
+          break;
+        case 1:
+          value = field.declared.peek();
+          break;
+        case 2:
+          value = field.declared;
+          break;
+        default:
+          continue;
+      }
+      if (value === undefined)
+        continue;
+      if (field.stable || field.frozen) {
+        const last = field.lastRefs[0];
+        if (field.frozen ? last !== undefined : last === value)
+          continue;
+        field.lastRefs[0] = value;
+      }
+      const base = laneSliceBase + (field.offset >> 2);
+      let changed = false;
+      if (value instanceof Float32Array) {
+        const lanes = field.size >> 2;
+        const n = value.length < lanes ? value.length : lanes;
+        let at = 0;
+        for (;at + 4 <= n; at += 4) {
+          const b = base + at;
+          let next = value[at], cur = floats[b];
+          if (next !== cur && !(next !== next && cur !== cur)) {
+            floats[b] = next;
+            changed = true;
+          }
+          next = value[at + 1];
+          cur = floats[b + 1];
+          if (next !== cur && !(next !== next && cur !== cur)) {
+            floats[b + 1] = next;
+            changed = true;
+          }
+          next = value[at + 2];
+          cur = floats[b + 2];
+          if (next !== cur && !(next !== next && cur !== cur)) {
+            floats[b + 2] = next;
+            changed = true;
+          }
+          next = value[at + 3];
+          cur = floats[b + 3];
+          if (next !== cur && !(next !== next && cur !== cur)) {
+            floats[b + 3] = next;
+            changed = true;
+          }
+        }
+        for (;at < n; at++) {
+          const b = base + at;
+          const next = value[at], cur = floats[b];
+          if (next !== cur && !(next !== next && cur !== cur)) {
+            floats[b] = next;
+            changed = true;
+          }
+        }
+        for (;at < lanes; at++) {
+          const b = base + at;
+          if (floats[b] !== 0) {
+            floats[b] = 0;
+            changed = true;
+          }
+        }
+      } else if (typeof value === "number") {
+        const lanes = field.size >> 2;
+        for (let at = 0;at < lanes; at++) {
+          const next = at === 0 ? value : 0;
+          const b = base + at;
+          const cur = floats[b];
+          if (next !== next && cur !== cur)
+            continue;
+          if (Math.fround(next) !== cur) {
+            floats[b] = next;
+            changed = true;
+          }
+        }
+      } else {
+        const numbers = value;
+        const first = numbers[0];
+        if (first !== null && first !== undefined && typeof first === "object" && (Array.isArray(first) || ArrayBuffer.isView(first))) {
+          const rows = numbers;
+          const lanes = field.size >> 2;
+          let lane = 0;
+          for (let row = 0;row < rows.length && lane < lanes; row++) {
+            const r = rows[row];
+            if (r !== null && r !== undefined && typeof r === "object" && (Array.isArray(r) || ArrayBuffer.isView(r))) {
+              const entries = r;
+              for (let j = 0;j < entries.length && lane < lanes; j++) {
+                const next = entries[j] ?? 0;
+                const b = base + lane;
+                const cur = floats[b];
+                if (!(next !== next && cur !== cur) && Math.fround(next) !== cur) {
+                  floats[b] = next;
+                  changed = true;
+                }
+                lane++;
+              }
+            } else {
+              const next = typeof r === "number" ? r : r ?? 0;
+              const b = base + lane;
+              const cur = floats[b];
+              if (!(next !== next && cur !== cur) && Math.fround(next) !== cur) {
+                floats[b] = next;
+                changed = true;
+              }
+              lane++;
+            }
+          }
+          for (;lane < lanes; lane++) {
+            const b = base + lane;
+            if (floats[b] !== 0) {
+              floats[b] = 0;
+              changed = true;
+            }
+          }
+        } else {
+          const lanes = field.size >> 2;
+          for (let at = 0;at < lanes; at++) {
+            const next = numbers[at] ?? 0;
+            const b = base + at;
+            const cur = floats[b];
+            if (next !== next && cur !== cur)
+              continue;
+            if (Math.fround(next) !== cur) {
+              floats[b] = next;
+              changed = true;
+            }
+          }
+        }
+      }
+      if (changed)
+        markSlotDirty(command, 0, queue2);
+    }
+    const count = countStatic !== null ? countStatic : resolveNumber2(spec.count, props, frameCtx);
+    const instances = instancesStatic !== null ? instancesStatic : spec.instances === undefined ? 1 : resolveNumber2(spec.instances, props, frameCtx);
+    writer.emit(OpCode.Draw, id, 0, count, instances);
+  }
+  function recordRing(props, frameCtx, writer) {
+    const queue2 = ctx.pendingUploads;
+    const ringIndex = recordCursor % ctx.drawRing;
+    recordCursor = recordCursor + 1;
+    const sliceBase = sliceOffsets[ringIndex];
+    for (let f = 0;f < fields.length; f++) {
+      const field = fields[f];
+      let value;
+      switch (field.kindCode) {
+        case 0:
+          value = field.declared(props, frameCtx);
+          break;
+        case 1:
+          value = field.declared.peek();
+          break;
+        case 2:
+          value = field.declared;
+          break;
+        default:
+          continue;
+      }
+      if (value === undefined)
+        continue;
+      if (field.stable || field.frozen) {
+        const last = field.lastRefs[ringIndex];
+        if (field.frozen ? last !== undefined : last === value)
+          continue;
+        field.lastRefs[ringIndex] = value;
+      }
+      const base = sliceBase + field.offset >> 2;
+      let changed = false;
+      if (value instanceof Float32Array) {
+        const lanes = field.size >> 2;
+        const n = value.length < lanes ? value.length : lanes;
+        let at = 0;
+        for (;at + 4 <= n; at += 4) {
+          const b = base + at;
+          let next = value[at], cur = floats[b];
+          if (next !== cur && !(next !== next && cur !== cur)) {
+            floats[b] = next;
+            changed = true;
+          }
+          next = value[at + 1];
+          cur = floats[b + 1];
+          if (next !== cur && !(next !== next && cur !== cur)) {
+            floats[b + 1] = next;
+            changed = true;
+          }
+          next = value[at + 2];
+          cur = floats[b + 2];
+          if (next !== cur && !(next !== next && cur !== cur)) {
+            floats[b + 2] = next;
+            changed = true;
+          }
+          next = value[at + 3];
+          cur = floats[b + 3];
+          if (next !== cur && !(next !== next && cur !== cur)) {
+            floats[b + 3] = next;
+            changed = true;
+          }
+        }
+        for (;at < n; at++) {
+          const b = base + at;
+          const next = value[at], cur = floats[b];
+          if (next !== cur && !(next !== next && cur !== cur)) {
+            floats[b] = next;
+            changed = true;
+          }
+        }
+        for (;at < lanes; at++) {
+          const b = base + at;
+          if (floats[b] !== 0) {
+            floats[b] = 0;
+            changed = true;
+          }
+        }
+      } else if (typeof value === "number") {
+        const lanes = field.size >> 2;
+        for (let at = 0;at < lanes; at++) {
+          const next = at === 0 ? value : 0;
+          const b = base + at;
+          const cur = floats[b];
+          if (next !== next && cur !== cur)
+            continue;
+          if (Math.fround(next) !== cur) {
+            floats[b] = next;
+            changed = true;
+          }
+        }
+      } else {
+        const numbers = value;
+        const first = numbers[0];
+        if (first !== null && first !== undefined && typeof first === "object" && (Array.isArray(first) || ArrayBuffer.isView(first))) {
+          const rows = numbers;
+          const lanes = field.size >> 2;
+          let lane = 0;
+          for (let row = 0;row < rows.length && lane < lanes; row++) {
+            const r = rows[row];
+            if (r !== null && r !== undefined && typeof r === "object" && (Array.isArray(r) || ArrayBuffer.isView(r))) {
+              const entries = r;
+              for (let j = 0;j < entries.length && lane < lanes; j++) {
+                const next = entries[j] ?? 0;
+                const b = base + lane;
+                const cur = floats[b];
+                if (!(next !== next && cur !== cur) && Math.fround(next) !== cur) {
+                  floats[b] = next;
+                  changed = true;
+                }
+                lane++;
+              }
+            } else {
+              const next = typeof r === "number" ? r : r ?? 0;
+              const b = base + lane;
+              const cur = floats[b];
+              if (!(next !== next && cur !== cur) && Math.fround(next) !== cur) {
+                floats[b] = next;
+                changed = true;
+              }
+              lane++;
+            }
+          }
+          for (;lane < lanes; lane++) {
+            const b = base + lane;
+            if (floats[b] !== 0) {
+              floats[b] = 0;
+              changed = true;
+            }
+          }
+        } else {
+          const lanes = field.size >> 2;
+          for (let at = 0;at < lanes; at++) {
+            const next = numbers[at] ?? 0;
+            const b = base + at;
+            const cur = floats[b];
+            if (next !== next && cur !== cur)
+              continue;
+            if (Math.fround(next) !== cur) {
+              floats[b] = next;
+              changed = true;
+            }
+          }
+        }
+      }
+      if (changed)
+        markSlotDirty(command, ringIndex, queue2);
+    }
+    const count = countStatic !== null ? countStatic : resolveNumber2(spec.count, props, frameCtx);
+    const instances = instancesStatic !== null ? instancesStatic : spec.instances === undefined ? 1 : resolveNumber2(spec.instances, props, frameCtx);
+    writer.emit(OpCode.Draw, id, ringIndex, count, instances);
+  }
   const command = {
     id,
     pipelineId,
@@ -13787,7 +14103,7 @@ function compileWgslSpec(spec, ctx) {
     storageId: spec.storage?.bufferId,
     pipeline: spec.pipeline ?? {},
     textureIds: boundTextures(reflection, spec),
-    fields: reflection.uniforms,
+    fields,
     bindings,
     slice: { base: sliceOffset, size: sliceBytes },
     sliceOffset,
@@ -13798,16 +14114,7 @@ function compileWgslSpec(spec, ctx) {
     uploadQueued: false,
     needsUpload: true,
     pipelineReady: false,
-    lastProps: undefined,
-    record(props, frameCtx, writer) {
-      command.lastProps = props;
-      const ringIndex = recordCursor % ctx.drawRing;
-      recordCursor = recordCursor + 1;
-      writeUniforms(command, ctx.arena, spec, props, frameCtx, ctx.pendingUploads, ringIndex);
-      const count = resolveNumber2(spec.count, props, frameCtx);
-      const instances = spec.instances === undefined ? 1 : resolveNumber2(spec.instances, props, frameCtx);
-      writer.emit(OpCode.Draw, id, ringIndex, count, instances);
-    }
+    record: ctx.drawRing === 1 ? recordSingleRing : recordRing
   };
   ctx.commands.push(command);
   const queue = ctx.pendingUploads;
@@ -13870,85 +14177,6 @@ function boundTextures(reflection, spec) {
   }
   return ids;
 }
-function writeUniforms(command, arena, spec, props, frameCtx, queue, ringIndex = 0) {
-  const fields = command.fields;
-  const uniforms = spec.uniforms;
-  if (uniforms === undefined)
-    return;
-  const floats = arena.floats;
-  const sliceOffset = command.sliceOffsets[ringIndex] ?? command.sliceOffset;
-  const fieldCount = fields.length;
-  for (let f = 0;f < fieldCount; f++) {
-    const field = fields[f];
-    const declared = uniforms[field.name];
-    if (declared === undefined)
-      continue;
-    let resolved;
-    if (typeof declared === "function")
-      resolved = declared(props, frameCtx);
-    else if (typeof declared === "object" && declared !== null && "peek" in declared) {
-      resolved = declared.peek();
-    } else
-      resolved = declared;
-    if (resolved === undefined)
-      continue;
-    const value = resolved;
-    const scalar = typeof value === "number";
-    const numbers = scalar ? EMPTY : value;
-    const base = (sliceOffset + field.offset) / 4;
-    const lanes = field.size / 4;
-    let changed = false;
-    const first = scalar ? undefined : numbers[0];
-    if (first !== null && first !== undefined && typeof first === "object" && (Array.isArray(first) || ArrayBuffer.isView(first))) {
-      const rows = numbers;
-      let lane = 0;
-      for (let row = 0;row < rows.length && lane < lanes; row++) {
-        const r = rows[row];
-        if (r !== null && r !== undefined && typeof r === "object" && (Array.isArray(r) || ArrayBuffer.isView(r))) {
-          const entries = r;
-          for (let j = 0;j < entries.length && lane < lanes; j++) {
-            const next = entries[j] ?? 0;
-            const cur = floats[base + lane];
-            if (!(next !== next && cur !== cur) && Math.fround(next) !== cur) {
-              floats[base + lane] = next;
-              changed = true;
-            }
-            lane++;
-          }
-        } else {
-          const next = typeof r === "number" ? r : r ?? 0;
-          const cur = floats[base + lane];
-          if (!(next !== next && cur !== cur) && Math.fround(next) !== cur) {
-            floats[base + lane] = next;
-            changed = true;
-          }
-          lane++;
-        }
-      }
-      for (;lane < lanes; lane++) {
-        if (floats[base + lane] !== 0) {
-          floats[base + lane] = 0;
-          changed = true;
-        }
-      }
-      if (changed)
-        markSlotDirty(command, ringIndex, queue);
-      continue;
-    }
-    for (let at = 0;at < lanes; at++) {
-      const next = scalar ? at === 0 ? value : 0 : numbers[at] ?? 0;
-      const cur = floats[base + at];
-      if (next !== next && cur !== cur)
-        continue;
-      if (Math.fround(next) !== cur) {
-        floats[base + at] = next;
-        changed = true;
-      }
-    }
-    if (changed)
-      markSlotDirty(command, ringIndex, queue);
-  }
-}
 function markSlotDirty(command, ringIndex, queue) {
   command.dirtySlots[ringIndex] = 1;
   command.needsUpload = true;
@@ -13957,7 +14185,6 @@ function markSlotDirty(command, ringIndex, queue) {
     queue.push(command);
   }
 }
-var EMPTY = [0];
 // packages/webgpu/src/executor.ts
 function createGpuExecutor(options) {
   const gpu = options.gpu;
@@ -13969,6 +14196,7 @@ function createGpuExecutor(options) {
   const multiIndexedFn = gpu.multiDrawIndexed;
   const MAX_BATCH = 512;
   const runArgs = new Uint32Array(MAX_BATCH * 4);
+  const dirtyScratch = [];
   let runCommand;
   let runLen = 0;
   let runRing = 0;
@@ -14039,7 +14267,8 @@ function createGpuExecutor(options) {
     gpu.submit();
   }
   function uploadDirtySlices(view) {
-    const dirty = [];
+    const dirty = dirtyScratch;
+    dirty.length = 0;
     if (queue !== null) {
       for (let at = 0;at < queue.length; at++) {
         const command = queue[at];
@@ -14059,7 +14288,7 @@ function createGpuExecutor(options) {
     if (dirty.length === 0)
       return;
     if (dirty.length > 1)
-      dirty.sort((a, b) => a.sliceOffset - b.sliceOffset);
+      dirty.sort(bySliceOffset);
     let from = 0;
     let to = 0;
     let window2 = 0;
@@ -14074,7 +14303,8 @@ function createGpuExecutor(options) {
       members = 0;
       loneView = undefined;
     };
-    for (const command of dirty) {
+    for (let di = 0;di < dirty.length; di++) {
+      const command = dirty[di];
       const slots = command.dirtySlots;
       const offsets = command.sliceOffsets;
       const ringCount = offsets.length;
@@ -14232,6 +14462,9 @@ function createGpuExecutor(options) {
       gpu.draw(count, instances);
   }
   return { run };
+}
+function bySliceOffset(a, b) {
+  return a.sliceOffset - b.sliceOffset;
 }
 // packages/webgpu/src/facade.ts
 function externalImageSize(source) {
@@ -16970,7 +17203,7 @@ async function createWebGpuRenderer(options) {
   const feeds = new Set;
   const builtinValues = createPassBuiltins();
   const writer = createTapeWriter(64);
-  const arena = createSliceArena(1 << 16);
+  const arena = createSliceArena(options.sliceArenaBytes ?? 1 << 16);
   const wgslCtx = createWgpuContext(arena, options.drawRing ?? 1);
   const executor = createGpuExecutor({ gpu, arena, commands: wgslCtx.commands, clears: [], context: wgslCtx, multiDraw: options.multiDraw });
   const [initW, initH] = getCanvasCssSize(canvas);

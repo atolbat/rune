@@ -121,4 +121,94 @@ describe('webgpuRenderer tape path', () => {
     expect(calls).toContain('setCanvasClearColor(0.07,0.08,0.11,1,d=1)')
     renderer.stop()
   })
+
+  // Task 228m — the WG twin of the GL leg's 228l contract tests
+  it('Task 228m — the stable-ref contract: a repeated reference skips the walk and the upload', async () => {
+    const { gpu, calls } = createRecordingGPU()
+    const renderer = await createWebGpuRenderer({
+      canvas: fakeCanvas(),
+      createGPU: async () => gpu,
+      observeResize: false,
+      now: () => 0,
+      requestFrame: () => () => {},
+    })
+    const view = new Float32Array(16)
+    view[0] = 2
+    const command = renderer.command({
+      shader: { wgsl: WGSL },
+      uniforms: { u_mvp: () => view, u_tint: [1, 0.5, 0.25, 1] },
+      stableUniforms: ['u_mvp'],
+      count: 3,
+    })
+    renderer.frame((_ctx, record) => record(command))
+    renderer.step(16) // settles: uploads
+    const afterFirst = calls.filter(c => c.startsWith('uploadUniforms')).length
+    expect(afterFirst).toBeGreaterThan(0)
+    renderer.frame((_ctx, record) => record(command))
+    renderer.step(16) // the SAME reference → no walk, no write, no upload
+    expect(calls.filter(c => c.startsWith('uploadUniforms')).length).toBe(afterFirst)
+    renderer.stop()
+  })
+
+  it('Task 228m — a reference change re-scans and re-uploads (A/B flips always differ)', async () => {
+    const { gpu, calls } = createRecordingGPU()
+    const renderer = await createWebGpuRenderer({
+      canvas: fakeCanvas(),
+      createGPU: async () => gpu,
+      observeResize: false,
+      now: () => 0,
+      requestFrame: () => () => {},
+    })
+    const a = new Float32Array(16); a[0] = 1
+    const b = new Float32Array(16); b[0] = 2
+    let current = a
+    const command = renderer.command({
+      shader: { wgsl: WGSL },
+      uniforms: { u_mvp: () => current, u_tint: [1, 0.5, 0.25, 1] },
+      stableUniforms: ['u_mvp'],
+      count: 3,
+    })
+    const step = (): void => {
+      renderer.frame((_ctx, record) => record(command))
+      renderer.step(16)
+    }
+    step() // uploads a
+    step() // skips (a === the slice's previous reference)
+    current = b
+    step() // the flip: a full walk + an upload of b
+    const mvpUploads = calls.filter(c => c.startsWith('uploadUniforms')).length
+    expect(mvpUploads).toBe(2) // the two settled uploads — the skipped middle frame added nothing
+    renderer.stop()
+  })
+
+  it('Task 228m — the frozen contract: the resolver call itself drops after the slice settles', async () => {
+    const { gpu, calls } = createRecordingGPU()
+    const renderer = await createWebGpuRenderer({
+      canvas: fakeCanvas(),
+      createGPU: async () => gpu,
+      observeResize: false,
+      now: () => 0,
+      requestFrame: () => () => {},
+    })
+    const a = new Float32Array(16); a[0] = 1
+    const b = new Float32Array(16); b[0] = 2
+    let current = a
+    const command = renderer.command({
+      shader: { wgsl: WGSL },
+      uniforms: { u_mvp: () => current, u_tint: [1, 0.5, 0.25, 1] },
+      frozenUniforms: ['u_mvp'],
+      count: 3,
+    })
+    const step = (): void => {
+      renderer.frame((_ctx, record) => record(command))
+      renderer.step(16)
+    }
+    step() // settles: uploads a
+    step() // the frozen skip: no call, no write, no upload
+    current = b
+    step() // THE DOCUMENTED TRADE: the frozen slice never re-reads
+    const mvpUploads = calls.filter(c => c.startsWith('uploadUniforms')).length
+    expect(mvpUploads).toBe(1)
+    renderer.stop()
+  })
 })

@@ -3513,3 +3513,54 @@ verify-228d PASS; wgdrag PASS; the demo profiler at the pins (csm 134.7
 vs 135.9, vsm 66.4 vs 65.8, pcf 97.2 vs 98.6, basic 65.8 vs 67.2).
 v=244 (the dist bundle carries the kit; the demo code itself is
 unchanged).
+
+## Task 228m — ROUND FOUR: the WG leg's low-level catch-up (the round target is beaten 1.5×)
+
+THE TASK: «копни куда глубже, на лоу-левел; главным образом оптимизируй
+вебгпу путь; цель та же (50%)».
+
+THE FINDING — the WG leg had received NONE of the GL arc's work: the
+T145 writeUniforms walked its fields with a per-record
+`spec.uniforms[name]` HASH LOOKUP + the full typeof resolver chain per
+field per record (the exact cost the GL leg's Task-228j killed), `?? 0`
+per lane (the GL leg's Task-228k fork dropped it for Float32Array
+sources — the WG fork never happened), no settle contracts (228l), an
+out-of-line 7-argument writeUniforms call per record, resolveNumber
+called per record for CONSTANT counts, the ring modulo paid even at
+drawRing=1, the executor allocating a fresh scratch array + a sort
+comparator closure per drain per frame. The bench
+(scripts/kit-load-wg-228m.mjs — NEW: the kit-load-228j driver on the WG
+leg, createWebGpuRenderer + the theory-E createCountingGPU quiet
+facade, the same 16-field SPEC WG-spelled, the same mvp mutation) put
+the PRE record at 1.51µs/command — FOUR TIMES the GL leg's 0.39µs.
+
+THE FIX — the full GL-arc port, WG-spelled: per-command UniformField
+clones (the wgsl reflection cache SHARES the uniform infos across
+commands from one source — the per-command resolver state rides the
+clone), the int kindCode switch (string switches never compile to jump
+tables), the Float32Array fork (fround is the identity on a typed-array
+load — the raw compare leads, the Task-179 NaN guard on the slow path,
+unrolled ×4, the short-array tail keeps the legacy ?? 0 rule), the
+settle contracts stableUniforms/frozenUniforms on WgpuDrawSpec (the GL
+228l semantics verbatim, per-ring-slice oracle), countStatic/
+instancesStatic, the single-ring twin, the executor's reused scratch +
+module-scope comparator + the indexed drain walk. The legacy semantics
+are preserved verbatim in the generic path (?? holes, fround compare,
+the Task-185 row contract, the Task-179 guard).
+
+THE NUMBERS (the interleaved A/B/A/B, both passes agree):
+K=64: frame 0.103 → 0.028 (−73%), record −79% · K=256: 0.407 → 0.102
+(−75%), record −79% · K=512: 0.814 → 0.246 (−70%), record −75% — on
+the DEFAULT path, no contract opt-in. The WG leg now SITS ON the GL
+leg's per-command cost (0.4µs vs 0.39µs). With the frozen contract the
+same bench reads K=256 0.082ms (−80% cumulative). The round target of
+−50% is beaten 1.5×.
+
+THE GATES: tsc 0; the full battery 0 fail (three NEW WG contract tests
+in webgpuTape.test.ts: the stable skip, the A/B flip re-upload, the
+frozen trade); the pixel gates 0 px on all four techs (first shot —
+the demo is untouched); the drag gate EXACT pins (366278/117858/0);
+verify-228d PASS; WGDRAG PASS (the new twins run the headless WG path);
+the profiler at the pins. One renderer option added: sliceArenaBytes
+(the WG twin of the GL arenaFloats — the bench raises the hardcoded
+64KB slice arena; the default is unchanged). v=245.

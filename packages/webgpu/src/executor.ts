@@ -86,6 +86,8 @@ export function createGpuExecutor(options: GpuExecutorOptions): GpuTapeExecutor 
   const multiIndexedFn = gpu.multiDrawIndexed
   const MAX_BATCH = 512
   const runArgs = new Uint32Array(MAX_BATCH * 4) // [vertexCount, instanceCount, firstVertex, firstInstance] × members
+  // Task 228m — the upload drain's reusable scratch (see uploadDirtySlices)
+  const dirtyScratch: RichWgpuCommand[] = []
   let runCommand: RichWgpuCommand | undefined
   let runLen = 0
   // Task 227 — the run's ring index (same command + same slice = one
@@ -187,7 +189,10 @@ export function createGpuExecutor(options: GpuExecutorOptions): GpuTapeExecutor 
    *  could exceed the buffer). A single dirty command rides the pre-178
    *  call verbatim (no window argument — the facade's own default). */
   function uploadDirtySlices(view: TapeView): void {
-    const dirty: RichWgpuCommand[] = []
+    // Task 228m — the drain's scratch list is REUSED between frames (a
+    // fresh array per frame was one GC allocation per frame for nothing)
+    const dirty = dirtyScratch
+    dirty.length = 0
     if (queue !== null) {
       for (let at = 0; at < queue.length; at++) {
         const command = queue[at] as RichWgpuCommand | undefined
@@ -202,7 +207,7 @@ export function createGpuExecutor(options: GpuExecutorOptions): GpuTapeExecutor 
       }
     }
     if (dirty.length === 0) return
-    if (dirty.length > 1) dirty.sort((a, b) => a.sliceOffset - b.sliceOffset)
+    if (dirty.length > 1) dirty.sort(bySliceOffset)
     // the merge walk: a run's window [from, to), the max per-slice binding
     // window, the run's member count (1 member → the classic call verbatim)
     let from = 0
@@ -229,7 +234,8 @@ export function createGpuExecutor(options: GpuExecutorOptions): GpuTapeExecutor 
     // (adjacent 256-aligned windows coalesce — the ring's slices are
     // contiguous by construction, so one command's dirty ring usually
     // lands as ONE merged upload).
-    for (const command of dirty) {
+    for (let di = 0; di < dirty.length; di++) {
+      const command = dirty[di]!
       const slots = command.dirtySlots
       const offsets = command.sliceOffsets
       const ringCount = offsets.length
@@ -464,4 +470,11 @@ interface RichWgpuCommand extends WgpuCommand {
   sliceViews?: (Uint8Array | undefined)[]
   needsUpload: boolean
   pipelineReady: boolean
+}
+
+/** Task 228m — the drain's sort comparator at module scope: a closure was
+ *  allocated per drain per frame (the sort itself is the Task-178 merged
+ *  upload's stable order — untouched). */
+function bySliceOffset(a: RichWgpuCommand, b: RichWgpuCommand): number {
+  return a.sliceOffset - b.sliceOffset
 }
